@@ -5,8 +5,8 @@
   "udpPort": 62071,
 
   "dashboard": {
-    "url": "https://panel.ornek.com/dvpx/reflector.php",
-    "token": "BURAYA_PANELDEN_URETTIGINIZ_TOKEN"
+    "url": "https://dvpx.algsoft.net.tr/reflector.php",
+    "token": "API_TOKEN"
   },
 
   "limits": {
