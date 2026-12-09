@@ -246,6 +246,8 @@ class Control {
     this.stamp = '';                 // politika damgası (md5)
     this.talkgroups = new Map();     // tgNumber -> {number, name, isActive, isPrivate}
     this.blocked = new Set();        // ana DMR ID'ler
+    this.txAllow = new Map();        // tgNumber -> Set(ana DMR ID) — yayin kilidi
+    this.emergency = { enabled: false, tg: 0, seconds: 3, targets: [] };
     /**
      * Panelin bildirdigi diger reflektorler (reflektorler arasi bag).
      *
@@ -295,6 +297,20 @@ class Control {
     this.closing = false;
     this.failures = 0;
     this.lastWarningKey = '';
+
+    /**
+     * CANLI DINLEME ADRESİ — panele bildirilecek WebSocket ucu.
+     *
+     * `index.js` dinleme sunucusunu kurduktan sonra burayı doldurur. Panel bu
+     * adresi ▶ düğmesine bağlar; boş kalırsa panelde düğme çıkmaz.
+     *
+     * Adresi reflektörün bildirmesi bilinçlidir: TLS'i Node'un kendisi mi
+     * sonlandırıyor yoksa öndeki vekil mi, sertifika hangi ana makine adına
+     * yazılı — bunları yalnızca reflektörü işleten kişi bilir.
+     */
+    this.listenUrl = '';
+    /** Adres DEĞİŞTİ mi? Yalnızca değişince bildiririz (bant genişliği). */
+    this.listenUrlSent = null;
 
     /* ── Kancalar (index.js bağlar) ──────────────────────────────────────── */
     this.onPolicy = null;            // (control) => void   politika uygulandı
@@ -415,6 +431,11 @@ class Control {
         name: String(t.name || ''),
         isActive: t.active !== false,
         isPrivate: t.private === true,
+        // YAYIN KILIDI — `isPrivate`den bagimsizdir:
+        //   isPrivate = kimler DUYABILIR
+        //   txLocked  = kimler KONUSABILIR (bkz. txAllow / mayTransmit)
+        // Eski panel bu alani gondermez; false kalir ve davranis degismez.
+        txLocked: t.txLocked === true,
       });
     }
 
@@ -443,6 +464,43 @@ class Control {
       grants.set(tg, set);
     }
 
+    // Yayin kilidi acik TG'lerde konusabilenler: tg -> Set(ana dmr id)
+    const txAllow = new Map();
+    const rawTx = snap.txAllow && typeof snap.txAllow === 'object' ? snap.txAllow : {};
+    for (const key of Object.keys(rawTx)) {
+      const tg = Number(key);
+      if (!Number.isFinite(tg)) {
+        continue;
+      }
+      const set = new Set();
+      for (const id of rawTx[key] || []) {
+        const n = Number(id);
+        if (Number.isFinite(n) && n > 0) {
+          set.add(baseDmrId(n));
+        }
+      }
+      txAllow.set(tg, set);
+    }
+
+    /* ACIL DURUM UYARISI. Panel gondermiyorsa kapali kalir.
+     * `tg` numarali grupta yayin basladiginda `targets` gruplarindaki diger
+     * konusmacilar susturulur ve yayinin ilk `seconds` saniyesi oraya
+     * kopyalanir (bkz. udp-server.js acilUyariBaslat). */
+    const em = snap.emergency && typeof snap.emergency === 'object' ? snap.emergency : {};
+    const emTargets = [];
+    for (const n of Array.isArray(em.targets) ? em.targets : []) {
+      const tg = Number(n);
+      if (Number.isFinite(tg) && tg > 0) {
+        emTargets.push(tg);
+      }
+    }
+    const emergency = {
+      enabled: em.enabled === true && emTargets.length > 0 && Number(em.tg) > 0,
+      tg: Number(em.tg) || 0,
+      seconds: Math.max(1, Math.min(15, Number(em.seconds) || 3)),
+      targets: emTargets,
+    };
+
     // Reflektorler arasi bag listesi. Panel bu alani gondermiyorsa (eski
     // surum panel) liste bos kalir ve reflektor tek basina calisir — davranis
     // eskisiyle birebir aynidir, hicbir sey bozulmaz.
@@ -462,6 +520,8 @@ class Control {
     this.talkgroups = tgs;
     this.blocked = blocked;
     this.grants = grants;
+    this.txAllow = txAllow;
+    this.emergency = emergency;
     this.peers = peers;
     // Panel bu alanı gondermiyorsa (eski surum panel) 0 kalir ve echo test
     // devre disi olur — davranis eskisiyle birebir aynidir, hicbir sey bozulmaz.
@@ -473,8 +533,12 @@ class Control {
     if (!fromCache) {
       this.savePolicy(snap);
       log.info(`politika guncellendi: ${tgs.size} TG, ${blocked.size} engelli, `
-        + `${grants.size} ozel TG yetkisi, ${peers.length} reflektor bagi `
-        + `(damga ${this.stamp.slice(0, 8)})`);
+        + `${grants.size} ozel TG yetkisi, ${txAllow.size} yayin kilidi, `
+        + `${peers.length} reflektor bagi`
+        + (emergency.enabled
+          ? `, acil uyari TG ${emergency.tg} → ${emergency.targets.length} grup`
+          : '')
+        + ` (damga ${this.stamp.slice(0, 8)})`);
       // index.js buradan: engellenen kullanıcıyı düşürür, yetkisi kalkan
       // aboneliği iptal eder. Politika değişikliği ANINDA hüküm sürer.
       if (typeof this.onPolicy === 'function') {
@@ -596,6 +660,26 @@ class Control {
       return { ok: false, reason: 'UNKNOWN_TG' };
     }
     return { ok: true, name: tg.name };
+  }
+
+  /**
+   * Bu kişi bu TG'ye YAYIN yapabilir mi?
+   *
+   * Kilit KAPALIYSA herkes konuşabilir (aboneliği varsa). Kilit AÇIKSA
+   * yalnızca panelde listelenen kimlikler konuşabilir; liste boşsa HİÇ KİMSE
+   * konuşamaz — "kilidi açtım ama yetkili eklemeyi unuttum" durumunda grubun
+   * herkese açılması, kilidin varlık sebebini ortadan kaldırırdı.
+   *
+   * Denetim DAİMA ana (ESSID'siz) kimlikle yapılır: yetkili kişinin ikinci
+   * telsizi de yayın yapabilsin.
+   */
+  mayTransmit(dmrId, tgNumber) {
+    const tg = this.talkgroups.get(Number(tgNumber));
+    if (!tg || !tg.txLocked) {
+      return true;
+    }
+    const set = this.txAllow.get(Number(tgNumber));
+    return !!set && set.has(baseDmrId(dmrId));
   }
 
   /** Kullanıcının bu özel TG'ye panelden verilmiş yetkisi var mı? */
@@ -739,6 +823,61 @@ class Control {
     return !(rec.sent && rec.active);
   }
 
+  /* ══ Canlı dinleme bileti ═══════════════════════════════════════════════ */
+
+  /**
+   * Tarayıcının sunduğu dinleme biletini PANELE doğrulatır.
+   *
+   * Bu, reflektörün panele SORU SORDUĞU nadir yerlerden biridir (politika
+   * normalde aşağı iner, telemetri yukarı çıkar). Neden burada soruyoruz?
+   * Çünkü bilet bir POLİTİKA DEĞİL, tek kullanımlık bir anahtardır: önceden
+   * dağıtılamaz ve yerel bir kopyası tutulamaz — tutulsaydı "tek kullanımlık"
+   * olmaktan çıkardı.
+   *
+   * İSTEK YOLU KİLİT GEREKTİRMEZ: panel erişilemezse yalnızca O SOKET
+   * reddedilir. Ses akışı, girişler ve abonelikler bundan hiç etkilenmez.
+   *
+   * Panelin `beat()` kuyruklarına DOKUNMAZ; ayrı, tek seferlik bir istektir.
+   *
+   * @param {string} ticket 64 haneli onaltılık bilet
+   * @returns {Promise<{ok:boolean, tg?:number, private?:boolean, admin?:string, error?:string}>}
+   */
+  async redeemListenTicket(ticket) {
+    const bilet = String(ticket || '');
+    if (!/^[0-9a-f]{64}$/.test(bilet)) {
+      return { ok: false, error: 'bad_ticket' };
+    }
+
+    // Panel adresine action ekliyoruz. Adres zaten sorgu dizesi taşıyor
+    // olabilir, bu yüzden ayıracı bakarak seçiyoruz.
+    const ayirac = this.url.indexOf('?') === -1 ? '?' : '&';
+    const url = `${this.url}${ayirac}action=listen_redeem`;
+
+    const res = await requestJson(url, {
+      method: 'POST',
+      token: this.token,
+      body: { ticket: bilet },
+    });
+
+    if (res.status === 200 && res.json && res.json.ok === true) {
+      return {
+        ok: true,
+        tg: Number(res.json.tg) || 0,
+        private: res.json.private === true,
+        admin: String(res.json.admin || ''),
+      };
+    }
+
+    /* 403 = bilet geçersiz. Bu bir ARIZA DEĞİLDİR (süresi geçmiş bir bilet
+     * olağandır), bu yüzden istisna atmıyoruz: çağıran taraf soketi kapatır.
+     * Diğer durumlar (5xx, ağ hatası) istisna olarak yukarı çıkar ve
+     * "doğrulanamadı" diye loglanır — reflektör KİLİTLENMEZ. */
+    if (res.status === 403 || res.status === 400) {
+      return { ok: false, error: String((res.json && res.json.error) || 'rejected') };
+    }
+    throw toControlError(res);
+  }
+
   /** Bekleyen iş var mı? (bildirim sıklığını bu belirler) */
   pending() {
     if (this.logins.length > 0) {
@@ -868,6 +1007,15 @@ class Control {
     if (isBoot) {
       body.boot = true;
     }
+    /* CANLI DİNLEME ADRESİ. Yalnızca DEĞİŞTİĞİNDE (ve ilk açılışta)
+     * gönderilir: her 2 saniyede aynı dizeyi yollamak bant genişliğini ve
+     * panelde gereksiz bir UPDATE'i boşa harcardı.
+     *
+     * Boş dizge de bir BİLGİDİR: işletmeci dinlemeyi kapattıysa panel ▶
+     * düğmesini kaldırmalıdır. Bu yüzden null ile '' ayrı tutulur. */
+    if (isBoot || this.listenUrlSent !== this.listenUrl) {
+      body.listen = this.listenUrl;
+    }
     if (loginBatch.length) {
       body.logins = loginBatch;
     }
@@ -945,6 +1093,10 @@ class Control {
       }
       if (plan.sentOnline) {
         this.lastOnlineSentAt = Date.now();
+      }
+      if (Object.prototype.hasOwnProperty.call(plan.body, 'listen')) {
+        // Panel kabul etti: aynı adresi tekrar göndermeyeceğiz.
+        this.listenUrlSent = plan.body.listen;
       }
 
       /* ── Politika ─────────────────────────────────────────────────────── */

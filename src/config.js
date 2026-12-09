@@ -82,6 +82,49 @@ const DEFAULTS = {
     //      "key": "<64 onaltilik karakter>" }]
     static: [],
   },
+  /**
+   * CANLI DINLEME UCU / live listen endpoint (WebSocket).
+   *
+   * Panel yoneticisi paneldeki ▶ dugmesiyle bir TG'yi tarayicidan dinler. Ses
+   * REFLEKTORDEN DOGRUDAN tarayiciya akar; panel sunucusundan gecmez.
+   *
+   * enabled false ise hicbir port acilmaz ve panel ▶ dugmesini GOSTERMEZ
+   * (panel adresi reflektorun bildirimiyle ogrenir; bildirmezse dugme cikmaz).
+   */
+  listen: {
+    enabled: false,
+    port: 62072,
+    path: '/dvpx-listen',
+    /**
+     * Tarayicinin baglanacagi GENEL adres. Reflektor bunu panele bildirir ve
+     * panel ▶ dugmesini bu adrese baglar.
+     *
+     * Panel HTTPS uzerinden yayinlaniyorsa BURASI wss:// OLMAK ZORUNDADIR;
+     * tarayicilar https bir sayfadan ws:// baglantisini engeller.
+     *   • Node kendi TLS'ini kuracaksa:  wss://ref1.ornek.com:62072/dvpx-listen
+     *   • Onde nginx/Caddy varsa:        wss://ref1.ornek.com/dvpx-listen
+     */
+    publicUrl: '',
+    /**
+     * TLS sertifikasi. VERILIRSE Node kendi HTTPS sunucusunu kurar (wss://).
+     * VERILMEZSE duz HTTP dinlenir ve TLS'i onde bir vekil sonlandirir.
+     *
+     * Sertifika yenilendiginde servis YENIDEN BASLATILMALIDIR: dosyalar
+     * yalnizca acilista okunur.
+     *   { "cert": "/etc/letsencrypt/live/ref1/fullchain.pem",
+     *     "key":  "/etc/letsencrypt/live/ref1/privkey.pem" }
+     */
+    tls: null,
+    /** Toplam es zamanli dinleyici ust siniri. */
+    maxListeners: 20,
+    /** Tek bir TG'yi es zamanli dinleyebilecek kisi sayisi. */
+    maxPerTalkgroup: 5,
+    /**
+     * Kabul edilen Origin listesi. BOS BIRAKIN: panelin adresinden
+     * (dashboard.url) kendiliginden turetilir. ['*'] denetimi kapatir.
+     */
+    allowedOrigins: [],
+  },
   logLevel: 'info',
   logCalls: true,
   statsEverySec: 60,
@@ -395,6 +438,68 @@ function loadConfig(configPath) {
     packetsPerSecond: requirePositive(P.packetsPerSecond, 'peers.packetsPerSecond',
       DEFAULTS.peers.packetsPerSecond),
     static: Array.isArray(P.static) ? P.static : [],
+  };
+
+  /* ── Canli dinleme ucu ─────────────────────────────────────────────────
+   * Kapali oldugunda hicbir sey dogrulanmaz: isletmeci bloga hic dokunmamis
+   * olabilir. Acikken port ve yol ZORUNLUDUR; publicUrl bos olabilir ama o
+   * durumda panel ▶ dugmesini gosteremez ve baslangicta uyari yazilir.
+   */
+  const DL = cfg.listen || {};
+  const listenAcik = DL.enabled === true;
+  let listenPort = Number(DL.port) || DEFAULTS.listen.port;
+  if (listenAcik) {
+    if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535) {
+      throw new Error(`config: listen.port gecersiz / invalid: ${DL.port}`);
+    }
+    if (listenPort === cfg.tcpPort) {
+      throw new Error('config: listen.port ile tcpPort AYNI olamaz / must differ from tcpPort.');
+    }
+    /* UDP ile ayni sayi teknik olarak mumkundur (ayri protokoller) ama
+     * isletmeciyi yanlis guvenlik duvari kuralina goturur; bilincli olarak
+     * reddediyoruz. */
+    if (listenPort === cfg.udpPort) {
+      throw new Error('config: listen.port ile udpPort ayni sayi olmasin '
+                    + '/ do not reuse the udpPort number for listen.port.');
+    }
+  }
+
+  let listenYol = String(DL.path || DEFAULTS.listen.path);
+  if (!listenYol.startsWith('/')) {
+    listenYol = `/${listenYol}`;
+  }
+
+  let genelAdres = String(DL.publicUrl || '').trim();
+  if (genelAdres !== '' && !/^wss?:\/\//i.test(genelAdres)) {
+    throw new Error('config: listen.publicUrl ws:// ya da wss:// ile baslamali '
+                  + `/ must start with ws:// or wss:// (got: ${genelAdres})`);
+  }
+
+  let listenTls = null;
+  if (DL.tls && typeof DL.tls === 'object' && (DL.tls.cert || DL.tls.key)) {
+    if (!DL.tls.cert || !DL.tls.key) {
+      throw new Error('config: listen.tls icin cert VE key birlikte verilmeli '
+                    + '/ both cert and key are required.');
+    }
+    listenTls = { cert: String(DL.tls.cert), key: String(DL.tls.key) };
+    if (DL.tls.ca) {
+      listenTls.ca = String(DL.tls.ca);
+    }
+  }
+
+  cfg.listen = {
+    enabled: listenAcik,
+    port: listenPort,
+    path: listenYol,
+    publicUrl: genelAdres,
+    tls: listenTls,
+    maxListeners: requirePositive(DL.maxListeners, 'listen.maxListeners',
+      DEFAULTS.listen.maxListeners),
+    maxPerTalkgroup: requirePositive(DL.maxPerTalkgroup, 'listen.maxPerTalkgroup',
+      DEFAULTS.listen.maxPerTalkgroup),
+    allowedOrigins: Array.isArray(DL.allowedOrigins)
+      ? DL.allowedOrigins.map((o) => String(o).trim()).filter((o) => o !== '')
+      : [],
   };
 
   if (!LOG_LEVELS.includes(String(cfg.logLevel))) {

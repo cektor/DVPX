@@ -25,6 +25,7 @@ const { SessionStore } = require('./sessions');
 const { TcpServer } = require('./tcp-server');
 const { UdpServer } = require('./udp-server');
 const { PeerManager } = require('./peers');
+const { ListenServer } = require('./listen');
 
 const log = createLogger('main');
 
@@ -34,7 +35,7 @@ const log = createLogger('main');
  * Banner, `--version` çıktısı ve panele bildirilen sürüm hep bunu okur.
  * Yükseltirken yalnızca bu satır değiştirilir.
  */
-const SURUM = '1.1.1';
+const SURUM = '1.2.0';
 
 // Panele bildirilecek sürüm de buradan beslenir: paneldeki Reflektörler
 // tablosunda her bildirimde tazelenir (bkz. control.setAgentVersion).
@@ -44,7 +45,7 @@ const BANNER = [
   '',
   '  ██████  ██    ██ ██████  ██   ██   DVPX Reflector',
   '  ██   ██ ██    ██ ██   ██  ██ ██    Digi Voice Protocol eXtended',
-  '  ██   ██ ██    ██ ██████    ███     TCP signalling + UDP voice',
+  '  ██   ██ ██    ██ ██████    ███     TCP signalling + UDP voice + WS listen',
   `  ██   ██  ██  ██  ██       ██ ██    version ${SURUM}`,
   '  ██████    ████   ██      ██   ██   −·· ···− ·−· −··−',
   '',
@@ -57,6 +58,7 @@ let state = {
   tcp: null,
   udp: null,
   peers: null,
+  listen: null,
   maintenanceTimer: null,
   statsTimer: null,
   shuttingDown: false,
@@ -315,6 +317,31 @@ async function main() {
     return;
   }
   state.tcp = tcp;
+  try { require("./cb-broker").cbBaslat({ tcp, cfg, log }); } catch (e) { log.warn("CB aracisi baslatilamadi: " + e.message); }
+
+  /* ══════════════════════════════════════════════════════════════════════════
+   * CANLI DINLEME UCU — panel yoneticisinin tarayicidan TG dinlemesi
+   *
+   * EN SONA BIRAKILDI ve HATASI OLUMCUL DEGILDIR: dinleme bir KOLAYLIKTIR,
+   * ses hizmetinin parcasi degildir. Port zaten kullanimdaysa ya da sertifika
+   * okunamiyorsa reflektor TCP/UDP ile calismaya DEVAM eder; yalnizca panelde
+   * ▶ dugmesi cikmaz. Bunun tersi — bir kolaylik yuzunden 3000 kullanicinin
+   * sesini kesmek — kabul edilemezdi.
+   * ══════════════════════════════════════════════════════════════════════════ */
+  if (cfg.listen.enabled) {
+    const listen = new ListenServer(cfg, control);
+    try {
+      await listen.start();
+      if (listen.acik) {
+        state.listen = listen;
+        udp.dinleme = listen;              // ses yolu artik dinleyicileri de besler
+        control.listenUrl = listen.publicUrl;   // panele bir sonraki bildirimde gider
+      }
+    } catch (err) {
+      log.error(`listen endpoint could not start (continuing without it): ${err.message}`);
+      log.error(`  Port ${cfg.listen.port} baska bir surec tarafindan kullaniliyor olabilir.`);
+    }
+  }
 
   /* ── Periyodik bakım ────────────────────────────────────────────────────── */
   state.maintenanceTimer = setInterval(() => {
@@ -343,6 +370,7 @@ async function main() {
         + `(bad ${u.malformed}, nosess ${u.unregistered}, ep ${u.endpointMismatch}, `
         + `nosub ${u.notSubscribed}, flood ${u.floodLimited}) | `
         + `${peers.ozet()} peerIn ${u.peerIn}`
+        + (state.listen ? ` | ${state.listen.ozet()}` : '')
       );
     } catch (err) {
       log.warn(`stats tick error: ${err.message}`);
@@ -430,6 +458,18 @@ async function main() {
       } catch (err) { /* ozet patlarsa bag hakkinda bir sey soylemiyoruz */ }
     }
 
+    /* Dinleme ucu ACILDI ama GENEL ADRES bos: panel ▶ dugmesini gosteremez.
+     * Isletmeci "actim ama calismiyor" der; bunu panelde gormesi gerekir. */
+    if (cfg.listen && cfg.listen.enabled) {
+      if (!state.listen) {
+        durum = (durum === 'error') ? durum : 'warn';
+        notlar.push('canli dinleme ucu acilamadi');
+      } else if (!cfg.listen.publicUrl) {
+        durum = (durum === 'error') ? durum : 'warn';
+        notlar.push('listen.publicUrl bos: panelde ▶ cikmaz');
+      }
+    }
+
     if (durum === 'ok') {
       notlar.push('TCP/UDP dinliyor, panel baglantisi saglam');
     }
@@ -479,6 +519,13 @@ async function shutdown(signal) {
     if (state.udp) await state.udp.close();
   } catch (err) {
     log.warn(`udp close error: ${err.message}`);
+  }
+  // Dinleyicilere "kapaniyorum" deyip soketleri kapat: tarayici "baglanti
+  // koptu" yerine nedenini gorur.
+  try {
+    if (state.listen) await state.listen.close();
+  } catch (err) {
+    log.warn(`listen close error: ${err.message}`);
   }
   // En son panel: çevrimiçi listeyi boşaltır, bekleyen kayıtları yazdırır.
   // Böylece reflektör kapalıyken panelde "hayalet kullanıcı" kalmaz.

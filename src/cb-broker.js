@@ -1,0 +1,1270 @@
+'use strict';
+
+/**
+ * DVPX Reflector — CB (Halk Bandı) MQTT aracısı / CB (citizens band) MQTT broker
+ *
+ * ══════════════════════════════════════════════════════════════════════════
+ * NE YAPAR? CB uygulamalarının (chwifunk protokolü, bkz. CB_PROTOKOL.md) kendi
+ * MQTT 3.1.1 sunucusu yerine bu reflektörün aracısını kullanabilmesi için
+ * WebSocket üzerinden MQTT sunar. Yeni bir port AÇMAZ: DVPX sinyalleşme portu
+ * (cfg.tcpPort, 62070) üzerinde iki protokolü ayırt eder.
+ *
+ * DEMULTIPLEXER (aynı port, üç yol):
+ *   • İlk baytlar "GET " → CB: WebSocket el sıkışması + MQTT.
+ *   • İlk bayt 0x16 (TLS ClientHello) → YALNIZCA cfg.cb.tls=true ve sertifika
+ *     (cb.tlsCert/tlsKey veya listen.tls) varsa TLS'e sarılır; şifre çözülmüş
+ *     akış yukarıdaki kurallarla yeniden okunur. Aksi halde bağlantı kesilir.
+ *     Varsayılan: TLS KAPALI, CB düz ws:// (şifresiz) çalışır.
+ *   • Diğer her şey → DVPX. Orijinal 'connection' dinleyicileri AYNEN çağrılır;
+ *     okunan baytlar socket.unshift() ile geri konur, DVPX hiçbir şeyi
+ *     fark etmez. Sniff 5 sn içinde 4 bayt getirmezse de DVPX'e verilir.
+ *
+ * TASARIM İLKELERİ:
+ *   1. BAĞIMLILIK YOKTUR. Yalnızca Node'un yerleşik modülleri (net, tls,
+ *      crypto, fs). WebSocket (RFC 6455) ve MQTT 3.1.1 elle yazılmıştır.
+ *   2. DVPX davranışı DEĞİŞMEZ. Sniff hatası/zaman aşımı DVPX'i etkilemez;
+ *      CB TLS'i yüklenemezse yalnızca CB'nin TLS yolu kapanır, düz yol çalışır.
+ *   3. Hiçbir işleyici istisna fırlatmaz. Bir istemcinin hatası yalnızca o
+ *      istemciyi düşürür.
+ *   4. Ses yolu bekletilmez. Tıkanmış bir istemcinin QoS0 ses çerçevesi atılır.
+ *
+ * SINIRLAR / LİMİTLER:
+ *   • En fazla cb.maxClients (500) eşzamanlı CB istemcisi.
+ *   • WebSocket çerçevesi en fazla 64 KB; MQTT paketi en fazla 64 KB.
+ *   • İstemci başına 200 abonelik; fazlası SUBACK'te 0x80 ile reddedilir.
+ *   • İstemci başına saniyede 120 PUBLISH; fazlası düşürülür (QoS1 ise yine
+ *     PUBACK gönderilir ki istemci sonsuza dek yeniden denemesin).
+ *   • Yazma tamponu 256 KB'ı aşan istemciye giden chwi/a/ (ses) çerçeveleri
+ *     atılır.
+ *   • Tutulan (retained) mesajlar 15 dakika sonra kendiliğinden düşer
+ *     (bayat presence). Toplam en fazla 10 000 kayıt.
+ *   • Keepalive: 1,5 × keepalive süresince hiçbir MQTT paketi gelmezse
+ *     istemci "kopmuş" sayılır ve will yayınlanır.
+ *
+ * BİLİNÇLİ SADELEŞTİRMELER (MQTT 3.1.1 alt kümesi):
+ *   • Giden QoS1 mesajlar QoS0 olarak gönderilir (min(yayın, abonelik) hesabı
+ *     yapılır ama 1 → 0 indirgenir). Ses zaten QoS0'dır; presence'ı alıcı
+ *     yalnızca tazeleme olarak kullanır. Gerekirse PUBLISH takibi eklenir.
+ *   • QoS2 desteklenmez: QoS2 yayın gelirse bağlantı protokol hatasıyla kapatılır.
+ *   • Oturumlar kalıcı değildir: cleanSession=0 istense bile session-present
+ *     her zaman 0 döner, abonelikler yeniden bağlanmada yeniden kurulur.
+ *   • Yalnızca "chwi/" öneki altındaki konular iletilir. Diğer konular yok
+ *     sayılır; "chwi" dışındaki düz abonelikler SUBACK'te 0x80 alır.
+ *
+ * KİMLİK: cb.user / cb.password. VARSAYILANLAR KAMUYA AÇIKTIR (dvcb /
+ * dvcb-27MHz); üretimde mutlaka kendi parolanızı yazın.
+ *
+ * YÖNETİM (Digi CB web eşitlemesi, isteğe bağlı — cb.webSync {url, token, intervalMs}):
+ *   Birkaç saniyede bir web'deki api/broker-sync.php'ye bağlı istemciler (kurulum
+ *   kimliği, takma ad, gerçek IP, kanal, TX) bildirilir; yanıtla gelen komutlar uygulanır:
+ *   • kick: istemci düşürülür.  • unlatch: o anki yayını kesilir (ses çerçeveleri, istemci
+ *     1,5 sn susana kadar atılır).  • blocks: engelli kurulum / IP bağlanamaz, engelli ad düşer.
+ *   • protected/admins: korumalı (yönetici) ad yalnız geçerli yönetici anahtarıyla kullanılır.
+ *     Yönetici uygulaması MQTT parolasını "<cb.password>|<anahtar>" olarak gönderir; düz
+ *     parola da kabul edilir (diğer istemciler etkilenmez). Yöneticinin istemci kimliği ve
+ *     konuları başka bir bağlantıdan kullanılamaz.
+ *   Web'e ulaşılamazsa son bilinen durum geçerli kalır; DVPX hiçbir şekilde etkilenmez.
+ * ══════════════════════════════════════════════════════════════════════════
+ */
+
+const net = require('net');
+const tls = require('tls');
+const fs = require('fs');
+const crypto = require('crypto');
+const https = require('https');
+
+/* ── Sabitler ─────────────────────────────────────────────────────────────── */
+
+const ONEK = 'chwi/';
+const MAX_FRAME = 64 * 1024;
+const MAX_MQTT_PAKET = 64 * 1024;
+const MAX_MQTT_TAMPON = 128 * 1024;
+const MAX_HEADER = 8 * 1024;
+const SNIFF_MS = 5000;
+const EL_SIKISMA_MS = 10000;
+const CONNECT_MS = 10000;
+const MAX_ABONELIK = 200;
+const YAYIN_LIMITI = 120;            // istemci başına saniyede PUBLISH
+const TIKANMA_ESIGI = 256 * 1024;
+const TUTMA_TTL_MS = 15 * 60 * 1000;
+const TUTMA_MAKS = 10000;
+const SUPUR_MS = 1000;
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const VARSAYILAN_KULLANICI = 'dvcb';
+const VARSAYILAN_PAROLA = 'dvcb-27MHz';
+const VARSAYILAN_MAKS_ISTEMCI = 500;
+
+const SYNC_MIN_MS = 1000;
+const SYNC_TIMEOUT_MS = 6000;
+const SES_SUSMA_MS = 1500;           // mandaldan düşürme: bu kadar sessizlik yayını bitirir
+
+const MQTT = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, SUBSCRIBE: 8, SUBACK: 9,
+  UNSUBSCRIBE: 10, UNSUBACK: 11, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
+
+/* ── Günlük yardımcısı (debug yoksa sessiz) ───────────────────────────────── */
+
+function guvenliLog(l) {
+  const bos = () => {};
+  const f = (ad) => (l && typeof l[ad] === 'function' ? l[ad].bind(l) : bos);
+  return { info: f('info'), warn: f('warn'), error: f('error'), debug: f('debug') };
+}
+
+/* ── Yapılandırma ─────────────────────────────────────────────────────────── */
+
+/**
+ * cfg.cb'yi okur. Sertifika dosyaları BİR KEZ okunur; herhangi bir hata CB
+ * TLS'ini devre dışı bırakır (düz CB ve DVPX etkilenmez).
+ */
+function okuAyar(cfg, log) {
+  const c = (cfg && cfg.cb && typeof cfg.cb === 'object') ? cfg.cb : {};
+  const listenTls = (cfg && cfg.listen && cfg.listen.tls) || {};
+
+  const ayar = {
+    enabled: c.enabled !== false,
+    user: String(c.user || VARSAYILAN_KULLANICI),
+    password: String(c.password || VARSAYILAN_PAROLA),
+    maxClients: Number.isFinite(Number(c.maxClients)) && Number(c.maxClients) > 0
+      ? Math.floor(Number(c.maxClients)) : VARSAYILAN_MAKS_ISTEMCI,
+    tlsCtx: null,
+    webSync: null,
+  };
+  const w = c.webSync;
+  if (w && typeof w === 'object' && /^https:\/\//.test(String(w.url || '')) && String(w.token || '').length >= 32) {
+    ayar.webSync = {
+      url: String(w.url),
+      token: String(w.token),
+      intervalMs: Math.max(SYNC_MIN_MS, Number(w.intervalMs) || 3000),
+    };
+  }
+
+  // TLS İSTEĞE BAĞLIDIR: varsayılan kapalı (ws:// düz). cb.tls=true ve sertifika
+  // varsa açılır; sertifika yoksa sessizce kapalı kalır (uyarı basılmaz).
+  const tlsIstendi = c.tls === true;
+  const certYolu = c.tlsCert || listenTls.cert || null;
+  const keyYolu = c.tlsKey || listenTls.key || null;
+  if (!tlsIstendi) {
+    ayar.tlsCtx = null;
+  } else if (certYolu && keyYolu) {
+    try {
+      ayar.tlsCtx = tls.createSecureContext({
+        cert: fs.readFileSync(certYolu),
+        key: fs.readFileSync(keyYolu),
+      });
+    } catch (err) {
+      log.warn(`CB TLS devre disi / CB TLS disabled: ${err.message}`);
+      ayar.tlsCtx = null;
+    }
+  } else if (certYolu || keyYolu) {
+    log.warn('CB TLS devre disi: tlsCert ve tlsKey birlikte verilmeli / both tlsCert and tlsKey are required');
+  }
+  return ayar;
+}
+
+/** TCP sunucusu nesnesini (ilk seviye özelliklerde) bulur. */
+function netSunucuBul(tcp) {
+  if (!tcp || typeof tcp !== 'object') { return null; }
+  for (const anahtar of Object.keys(tcp)) {
+    const v = tcp[anahtar];
+    if (v instanceof net.Server) { return v; }
+  }
+  return null;
+}
+
+/* ── Ham yardımcılar ──────────────────────────────────────────────────────── */
+
+/** Sunucudan istemciye WebSocket çerçevesi (maskesiz). */
+function wsKare(op, yuk) {
+  const n = yuk.length;
+  let bas;
+  if (n < 126) {
+    bas = Buffer.alloc(2);
+    bas[1] = n;
+  } else if (n < 65536) {
+    bas = Buffer.alloc(4);
+    bas[1] = 126;
+    bas.writeUInt16BE(n, 2);
+  } else {
+    bas = Buffer.alloc(10);
+    bas[1] = 127;
+    bas.writeUInt32BE(0, 2);
+    bas.writeUInt32BE(n, 6);
+  }
+  bas[0] = 0x80 | op;
+  return Buffer.concat([bas, yuk]);
+}
+
+/** MQTT kalan uzunluk (remaining length) kodlaması. */
+function kalanUzunluk(n) {
+  const cikti = [];
+  let x = n;
+  do {
+    let d = x % 128;
+    x = Math.floor(x / 128);
+    if (x > 0) { d |= 0x80; }
+    cikti.push(d);
+  } while (x > 0);
+  return Buffer.from(cikti);
+}
+
+/** MQTT UTF-8 dizgi: 2 bayt uzunluk + içerik. */
+function mqttDizgi(s) {
+  const b = Buffer.from(s, 'utf8');
+  const h = Buffer.alloc(2);
+  h.writeUInt16BE(b.length, 0);
+  return Buffer.concat([h, b]);
+}
+
+/** MQTT paketi: sabit başlık (tip+bayrak) + kalan uzunluk + gövde. */
+function mqttPaket(baslik, govde) {
+  return Buffer.concat([Buffer.from([baslik]), kalanUzunluk(govde.length), govde]);
+}
+
+/** MQTT konu eşleşmesi (+ ve # joker kuralları). */
+function eslesir(filtre, konu) {
+  const f = filtre.split('/');
+  const t = konu.split('/');
+  for (let i = 0; i < f.length; i += 1) {
+    if (f[i] === '#') { return true; }
+    if (i >= t.length) { return false; }
+    if (f[i] !== '+' && f[i] !== t[i]) { return false; }
+  }
+  return f.length === t.length;
+}
+
+/** Abonelik filtresi geçerli mi? (# yalnızca sonda, + tam seviye) */
+function filtreGecerli(f) {
+  if (!f || f.length > 256) { return false; }
+  const parca = f.split('/');
+  for (let i = 0; i < parca.length; i += 1) {
+    const p = parca[i];
+    if (p === '#') { if (i !== parca.length - 1) { return false; } }
+    else if (p.includes('#') || (p.includes('+') && p !== '+')) { return false; }
+  }
+  return true;
+}
+
+/** Yayın konusu geçerli mi? (joker içermez, boş değil) */
+function konuGecerli(k) {
+  return !!k && !k.includes('+') && !k.includes('#');
+}
+
+/** Kapsam dışı CB konusu mu? Yalnızca chwi/ öneki işlenir. */
+function cbKonusu(k) {
+  return k.startsWith(ONEK);
+}
+
+/** Sabit zamanlı parola karşılaştırması (SHA-256 özeti üzerinden). */
+function sabitEsit(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+/** Benzer görünen adları tek biçime indirger (web'deki nickSkeleton ile aynı). */
+function adIskeleti(ad) {
+  const s = String(ad || '').toUpperCase().replace(/[^A-Z0-9 _\-.]/g, '').replace(/[^A-Z0-9]/g, '');
+  return s.replace(/[01I582]/g, (h) => ({ 0: 'O', 1: 'L', I: 'L', 5: 'S', 8: 'B', 2: 'Z' }[h]));
+}
+
+/** "chwi-<kurulum>" istemci kimliğinden kurulum kimliği (yoksa null). */
+function kurulumKimligi(cid) {
+  const m = /^chwi-([A-Za-z0-9_-]{8,64})$/.exec(String(cid || ''));
+  return m ? m[1] : null;
+}
+
+/** Konunun sahibi: chwi/p/<id> ya da chwi/a/<kanal>/<id> → { tur: 'p'|'a', id } */
+function konuSahibi(k) {
+  const p = k.split('/');
+  if (p.length === 3 && p[1] === 'p') { return { tur: 'p', id: p[2] }; }
+  if (p.length === 4 && p[1] === 'a') { return { tur: 'a', id: p[3] }; }
+  return null;
+}
+
+function ipYaz(a) {
+  return String(a || '').replace(/^::ffff:/, '');
+}
+
+/** MQTT gövdesinden UTF-8 dizgi okur. Sınır dışıysa hata fırlatır. */
+function dizgiOku(govde, p) {
+  if (p + 2 > govde.length) { throw new Error('MQTT dizgi uzunlugu eksik'); }
+  const n = govde.readUInt16BE(p);
+  if (p + 2 + n > govde.length) { throw new Error('MQTT dizgi tasiyor'); }
+  return { s: govde.toString('utf8', p + 2, p + 2 + n), p: p + 2 + n };
+}
+
+/* ══ Aracı / Broker ══════════════════════════════════════════════════════════ */
+
+class CbAraci {
+  constructor(ayar, log) {
+    this.ayar = ayar;
+    this.log = log;
+    /** @type {Set<object>} CB el sıkışmasını geçmiş ya da bekleyen tüm istemciler */
+    this.istemciler = new Set();
+    /** clientId -> istemci (aynı kimlikle yeni bağlantı eskisini düşürür) */
+    this.kimlikler = new Map();
+    /** konu -> { yuk: Buffer, qos, ts } */
+    this.tutulan = new Map();
+    this.sonrakiId = 1;
+    this.supurTimer = null;
+    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0 };
+    /** Web eşitlemesinden gelen son durum / last state from the web sync */
+    this.web = {
+      tamam: false,                       // en az bir kez başarıyla eşitlendi mi
+      engel: { install: new Set(), nick: new Set(), ip: new Set() },
+      korunan: new Set(),                 // korumalı ad iskeletleri
+      yoneticiler: new Map(),             // sha256(anahtar) -> { nick, id }
+      suruyor: false,
+      hata: 0,
+    };
+  }
+
+  basla() {
+    this.supurTimer = setInterval(() => this.supur(), SUPUR_MS);
+    if (this.supurTimer.unref) { this.supurTimer.unref(); }
+    if (this.ayar.webSync) {
+      this.esitTimer = setInterval(() => this.esitle(), this.ayar.webSync.intervalMs);
+      if (this.esitTimer.unref) { this.esitTimer.unref(); }
+      setTimeout(() => this.esitle(), 500).unref();
+      this.log.info(`CB: web esitlemesi acik (${this.ayar.webSync.intervalMs} ms)`);
+    }
+  }
+
+  /* ── Yönetim: web eşitlemesi ───────────────────────────────────────── */
+
+  /** İstemcinin geçerli yönetici kaydı ({nick,id}) ya da null. */
+  yonetici(c) {
+    if (!c.yoneticiHash) { return null; }
+    const y = this.web.yoneticiler.get(c.yoneticiHash);
+    return y && y.id === c.iid ? y : null;
+  }
+
+  /** Bu kurulum kimliğiyle bağlı, doğrulanmış yönetici istemcisi var mı (kendisi hariç)? */
+  yoneticiSahibi(id, haric) {
+    const c = this.kimlikler.get(`chwi-${id}`);
+    return c && c !== haric && !c.kapali && this.yonetici(c) ? c : null;
+  }
+
+  /** Ad bu istemci için yasak mı? (engelli ad ya da yönetici anahtarı olmadan korumalı ad) */
+  adYasak(c, ad) {
+    if (!ad) { return null; }
+    if (this.web.engel.nick.has(String(ad).toUpperCase())) { return 'engelli-ad'; }
+    const sk = adIskeleti(ad);
+    if (sk && this.web.korunan.has(sk)) {
+      const y = this.yonetici(c);
+      if (!y || adIskeleti(y.nick) !== sk) { return 'korumali-ad'; }
+    }
+    return null;
+  }
+
+  esitle() {
+    const w = this.ayar.webSync;
+    if (!w || this.web.suruyor) { return; }
+    this.web.suruyor = true;
+    let bitti = false;
+    const son = (veri) => {
+      if (bitti) { return; }
+      bitti = true;
+      this.web.suruyor = false;
+      if (veri) { this.esitUygula(veri); }
+    };
+    try {
+      const liste = [];
+      for (const c of this.istemciler) {
+        if (!c.baglandi || c.kapali) { continue; }
+        const y = this.yonetici(c);
+        liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
+          ch: c.kanal, tx: c.tx === true, admin: y ? y.nick : null, since: Math.floor(c.kurulan / 1000) });
+      }
+      const govde = Buffer.from(JSON.stringify({ clients: liste }), 'utf8');
+      const u = new URL(w.url);
+      const istek = https.request({
+        hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': govde.length,
+          'X-Broker-Token': w.token, 'User-Agent': 'dvpx-cb-broker' },
+        timeout: SYNC_TIMEOUT_MS,
+      }, (yanit) => {
+        const parcalar = [];
+        let boy = 0;
+        yanit.on('data', (d) => { boy += d.length; if (boy <= 1024 * 1024) { parcalar.push(d); } });
+        yanit.on('end', () => {
+          let j = null;
+          try { j = JSON.parse(Buffer.concat(parcalar).toString('utf8')); } catch (err) { j = null; }
+          if (yanit.statusCode !== 200 || !j || j.ok !== true) {
+            this.web.hata += 1;
+            if (this.web.hata === 1 || this.web.hata % 100 === 0) {
+              this.log.warn(`CB: web esitlemesi basarisiz (HTTP ${yanit.statusCode})`);
+            }
+            return son(null);
+          }
+          this.web.hata = 0;
+          return son(j);
+        });
+        yanit.on('error', () => son(null));
+      });
+      istek.on('timeout', () => { istek.destroy(new Error('zaman asimi')); });
+      istek.on('error', (err) => {
+        this.web.hata += 1;
+        if (this.web.hata === 1 || this.web.hata % 100 === 0) {
+          this.log.warn(`CB: web esitlemesi hatasi: ${err.message}`);
+        }
+        son(null);
+      });
+      istek.end(govde);
+    } catch (err) {
+      this.log.warn(`CB: web esitlemesi istisnasi: ${err.message}`);
+      son(null);
+    }
+  }
+
+  esitUygula(j) {
+    try {
+      const dizi = (v) => (Array.isArray(v) ? v.map(String) : []);
+      const b = j.blocks || {};
+      this.web.engel = { install: new Set(dizi(b.install)), nick: new Set(dizi(b.nick).map((x) => x.toUpperCase())),
+        ip: new Set(dizi(b.ip)) };
+      this.web.korunan = new Set(dizi(j.protected));
+      const yon = new Map();
+      for (const y of Array.isArray(j.admins) ? j.admins : []) {
+        if (y && typeof y.h === 'string' && typeof y.id === 'string') { yon.set(y.h, { nick: String(y.nick || ''), id: y.id }); }
+      }
+      this.web.yoneticiler = yon;
+      this.web.tamam = true;
+
+      const kes = new Set(dizi(j.kick));
+      const dusur = new Set(dizi(j.unlatch));
+      for (const c of Array.from(this.istemciler)) {
+        if (!c.baglandi || c.kapali) { continue; }
+        // Yalnız şu an yayın yapan istemci kesilir; sonraki yeni yayını serbesttir.
+        if (c.iid && dusur.has(c.iid) && Date.now() - c.sonSes < SES_SUSMA_MS) {
+          c.kesik = true;
+          this.log.info(`CB: yonetici mandaldan dusurdu ${c.kimlik}`);
+        }
+        let neden = null;
+        if (c.iid && kes.has(c.iid)) { neden = 'yonetici-kesti'; }
+        else if (c.iid && this.web.engel.install.has(c.iid)) { neden = 'engelli-kurulum'; }
+        else if (c.ip && this.web.engel.ip.has(c.ip)) { neden = 'engelli-ip'; }
+        else { neden = this.adYasak(c, c.ad); }
+        if (neden) {
+          this.log.info(`CB: istemci dusuruldu ${c.kimlik} (${neden})`);
+          this.kapat(c, neden, true);
+        }
+      }
+    } catch (err) {
+      this.log.warn(`CB: esitleme yaniti islenemedi: ${err.message}`);
+    }
+  }
+
+  /* ── Bağlantı kabulü ───────────────────────────────────────────────── */
+
+  /**
+   * Demultiplexer tarafından çağrılır. `ilk` ilk okunmuş baytlardır ("GET " ile
+   * başlar); soket henüz hiçbir veri tüketmemiştir.
+   */
+  kabulEt(soket, ilk) {
+    try {
+      if (this.istemciler.size >= this.ayar.maxClients) {
+        this.log.warn(`CB: kapasite dolu (${this.istemciler.size}/${this.ayar.maxClients})`);
+        soket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      const c = {
+        id: this.sonrakiId++,
+        soket,
+        kurulan: Date.now(),
+        gorulen: Date.now(),
+        ws: false,         // WebSocket el sıkışması tamam mı
+        el: Buffer.alloc(0),
+        wsTampon: Buffer.alloc(0),
+        wsParca: false,    // parçalı mesaj devam ediyor mu
+        mqtt: Buffer.alloc(0),
+        baglandi: false,   // MQTT CONNECT kabul edildi mi
+        kapali: false,
+        kimlik: null,
+        anahtar: 0,
+        abonelikler: new Map(),   // filtre -> verilen QoS (0 veya 1)
+        vasiyet: null,            // { konu, yuk, qos, tut }
+        yayinPencere: 0,
+        yayinSayi: 0,
+        dusen: 0,
+        elZamanAsimi: null,
+        ip: ipYaz(soket.remoteAddress),
+        iid: null,          // "chwi-<id>" istemci kimliğinden kurulum kimliği
+        ad: '',             // presence'taki takma ad
+        kanal: null,
+        tx: false,
+        yoneticiHash: null, // MQTT parolasındaki yönetici anahtarının SHA-256 özeti
+        kesik: false,       // mandaldan düşürüldü: yayın bitene kadar ses atılır
+        sonSes: 0,
+      };
+      this.istemciler.add(c);
+
+      try { soket.setNoDelay(true); } catch (err) { /* yok */ }
+      c.elZamanAsimi = setTimeout(() => this.kapat(c, 'el-sikisma-zaman-asimi', false), EL_SIKISMA_MS);
+      if (c.elZamanAsimi.unref) { c.elZamanAsimi.unref(); }
+
+      soket.on('data', (d) => this.veri(c, d));
+      soket.on('error', () => this.kapat(c, 'soket-hatasi', true));
+      soket.on('close', () => this.kapat(c, 'soket-kapandi', true));
+      // Sniff 'readable' ile okudu; 'data' dinleyicisi akışı kendiliğinden
+      // başlatmaz (flowing=false iken). Açıkça başlatıyoruz.
+      if (soket.readableFlowing !== true) { soket.resume(); }
+
+      this.veri(c, ilk);
+    } catch (err) {
+      this.log.warn(`CB: kabul hatasi / accept error: ${err.message}`);
+      try { soket.destroy(); } catch (e) { /* yok */ }
+    }
+  }
+
+  veri(c, d) {
+    if (c.kapali || !d || d.length === 0) { return; }
+    try {
+      if (!c.ws) {
+        c.el = c.el.length ? Buffer.concat([c.el, d]) : d;
+        const son = c.el.indexOf('\r\n\r\n');
+        if (son < 0) {
+          if (c.el.length > MAX_HEADER) { this.http(c, 431, 'basliklar cok buyuk'); }
+          return;
+        }
+        const bas = c.el.subarray(0, son).toString('latin1');
+        const artik = c.el.subarray(son + 4);
+        c.el = Buffer.alloc(0);
+        if (!this.el(c, bas)) { return; }
+        if (artik.length) { this.wsVeri(c, artik); }
+        return;
+      }
+      this.wsVeri(c, d);
+    } catch (err) {
+      this.log.warn(`CB: istemci #${c.id} hatasi / client error: ${err.message}`);
+      this.kapat(c, 'istisna', true);
+    }
+  }
+
+  /* ── WebSocket el sıkışması (RFC 6455 §4.2) ─────────────────────────── */
+
+  el(c, bas) {
+    const satirlar = bas.split('\r\n');
+    const ilk = satirlar[0].split(' ');
+    if (ilk.length < 3 || ilk[0] !== 'GET' || ilk[2] !== 'HTTP/1.1') {
+      this.http(c, 400, 'gecersiz istek satiri');
+      return false;
+    }
+    const h = {};
+    for (let i = 1; i < satirlar.length; i += 1) {
+      const k = satirlar[i].indexOf(':');
+      if (k < 0) { continue; }
+      const ad = satirlar[i].slice(0, k).trim().toLowerCase();
+      const deger = satirlar[i].slice(k + 1).trim();
+      h[ad] = h[ad] ? `${h[ad]},${deger}` : deger;
+    }
+
+    if (!/(^|,)\s*websocket\s*(,|$)/i.test(h.upgrade || '')) {
+      this.http(c, 426, 'WebSocket yukseltmesi gerekli / WebSocket upgrade required');
+      return false;
+    }
+    if (!/(^|,)\s*upgrade\s*(,|$)/i.test(h.connection || '')) {
+      this.http(c, 400, 'Connection: Upgrade eksik');
+      return false;
+    }
+    const anahtar = h['sec-websocket-key'] || '';
+    if (!/^[A-Za-z0-9+/]{22}==$/.test(anahtar)) {
+      this.http(c, 400, 'Sec-WebSocket-Key gecersiz');
+      return false;
+    }
+    if ((h['sec-websocket-version'] || '') !== '13') {
+      this.http(c, 426, 'Upgrade Required', 'Sec-WebSocket-Version: 13\r\n');
+      return false;
+    }
+
+    // Yol serbest: herhangi bir yol kabul edilir. Alt protokol "mqtt" istenmişse
+    // yankılanır; istenmemişse yine de kabul edilir (lenient).
+    const altProtokoller = (h['sec-websocket-protocol'] || '').split(',').map((s) => s.trim());
+    const mqttIstendi = altProtokoller.includes('mqtt');
+    const kabul = crypto.createHash('sha1').update(anahtar + WS_GUID).digest('base64');
+
+    c.ws = true;
+    if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
+    c.soket.write('HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\n'
+      + 'Connection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${kabul}\r\n`
+      + (mqttIstendi ? 'Sec-WebSocket-Protocol: mqtt\r\n' : '')
+      + '\r\n');
+    c.elZamanAsimi = setTimeout(() => this.kapat(c, 'connect-zaman-asimi', false), CONNECT_MS);
+    if (c.elZamanAsimi.unref) { c.elZamanAsimi.unref(); }
+    return true;
+  }
+
+  http(c, kod, mesaj, ekBaslik) {
+    this.log.debug(`CB: el sikisma reddedildi #${c.id} ${kod} ${mesaj}`);
+    try {
+      c.soket.end(`HTTP/1.1 ${kod} ${mesaj}\r\n${ekBaslik || ''}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+    } catch (err) { /* yok */ }
+    c.kapali = true;
+    this.istemciler.delete(c);
+    setTimeout(() => { try { c.soket.destroy(); } catch (e) { /* yok */ } }, 1000).unref();
+  }
+
+  /* ── WebSocket çerçeveleme (istemci → sunucu, maskeli) ─────────────── */
+
+  wsVeri(c, d) {
+    c.wsTampon = c.wsTampon.length ? Buffer.concat([c.wsTampon, d]) : d;
+    for (;;) {
+      if (c.kapali) { return; }
+      const b = c.wsTampon;
+      if (b.length < 2) { return; }
+
+      if (b[0] & 0x70) { this.wsKapat(c, 1002, 'RSV biti'); return; }
+      const fin = (b[0] & 0x80) !== 0;
+      const op = b[0] & 0x0f;
+      const maskeli = (b[1] & 0x80) !== 0;
+      let uzunluk = b[1] & 0x7f;
+      let p = 2;
+
+      if (!maskeli) { this.wsKapat(c, 1002, 'maskesiz cerceve'); return; }
+      if (uzunluk === 126) {
+        if (b.length < 4) { return; }
+        uzunluk = b.readUInt16BE(2);
+        p = 4;
+      } else if (uzunluk === 127) {
+        if (b.length < 10) { return; }
+        if (b.readUInt32BE(2) !== 0 || b.readUInt32BE(6) > MAX_FRAME) {
+          this.wsKapat(c, 1009, 'cerceve cok buyuk');
+          return;
+        }
+        uzunluk = b.readUInt32BE(6);
+        p = 10;
+      }
+      if (uzunluk > MAX_FRAME) { this.wsKapat(c, 1009, 'cerceve cok buyuk'); return; }
+      if (op >= 0x8 && (!fin || uzunluk > 125)) { this.wsKapat(c, 1002, 'kontrol cercevesi'); return; }
+      if (b.length < p + 4 + uzunluk) { return; }
+
+      const maske = b.subarray(p, p + 4);
+      p += 4;
+      const yuk = Buffer.allocUnsafe(uzunluk);
+      for (let i = 0; i < uzunluk; i += 1) { yuk[i] = b[p + i] ^ maske[i & 3]; }
+      c.wsTampon = b.subarray(p + uzunluk);
+
+      // Parçalı mesaj durumu
+      if (op === 0x0) {
+        if (!c.wsParca) { this.wsKapat(c, 1002, 'devam cercevesi beklenmiyordu'); return; }
+        if (fin) { c.wsParca = false; }
+      } else if (op === 0x1 || op === 0x2) {
+        if (c.wsParca) { this.wsKapat(c, 1002, 'parcali mesaj icinde yeni veri'); return; }
+        if (!fin) { c.wsParca = true; }
+      }
+
+      if (op === 0x0 || op === 0x1 || op === 0x2) {
+        // MQTT bir bayt akışıdır; WebSocket mesaj sınırları paket sınırı değildir.
+        c.mqtt = c.mqtt.length ? Buffer.concat([c.mqtt, yuk]) : yuk;
+        if (c.mqtt.length > MAX_MQTT_TAMPON) { this.wsKapat(c, 1009, 'MQTT tamponu tasti'); return; }
+        this.mqttVeri(c);
+      } else if (op === 0x8) {
+        // İstemci kapatma istedi: aynı kodla yanıtla ve soketi kapat.
+        this.kapat(c, 'ws-kapat', true, Buffer.from(yuk.subarray(0, 2)));
+        return;
+      } else if (op === 0x9) {
+        this.gonderSoket(c, wsKare(0xa, yuk));
+      }
+      // 0xA (pong) yok sayılır.
+    }
+  }
+
+  wsKapat(c, kod, neden) {
+    this.log.debug(`CB: #${c.id} WebSocket hatasi: ${neden}`);
+    const k = Buffer.alloc(2);
+    k.writeUInt16BE(kod, 0);
+    this.kapat(c, `ws-${kod}`, true, k);
+  }
+
+  gonderSoket(c, kare) {
+    if (c.kapali) { return; }
+    try { c.soket.write(kare); } catch (err) { this.kapat(c, 'yazma-hatasi', true); }
+  }
+
+  /* ── MQTT çerçeveleme ──────────────────────────────────────────────── */
+
+  mqttVeri(c) {
+    const b = c.mqtt;
+    let ofs = 0;
+    while (b.length - ofs >= 2) {
+      if (c.kapali) { return; }
+      const baslik = b[ofs];
+      let p = ofs + 1;
+      let uzunluk = 0;
+      let carpan = 1;
+      let tam = false;
+      for (let k = 0; k < 4; k += 1) {
+        if (p >= b.length) { break; }
+        const x = b[p];
+        p += 1;
+        uzunluk += (x & 0x7f) * carpan;
+        carpan *= 128;
+        if ((x & 0x80) === 0) { tam = true; break; }
+      }
+      if (!tam) {
+        if (b.length - ofs >= 5) { throw new Error('MQTT kalan uzunluk bozuk'); }
+        break;
+      }
+      if (uzunluk > MAX_MQTT_PAKET) { throw new Error('MQTT paketi cok buyuk'); }
+      if (b.length - p < uzunluk) { break; }
+      const govde = b.subarray(p, p + uzunluk);
+      ofs = p + uzunluk;
+      c.gorulen = Date.now();
+      this.mqttIsle(c, baslik >> 4, baslik & 0x0f, govde);
+    }
+    c.mqtt = ofs ? Buffer.from(b.subarray(ofs)) : b;
+  }
+
+  mqttIsle(c, tip, bayrak, govde) {
+    if (c.kapali) { return; }
+    if (!c.baglandi && tip !== MQTT.CONNECT) { throw new Error('ilk paket CONNECT degil'); }
+
+    switch (tip) {
+      case MQTT.CONNECT: return this.connect(c, govde);
+      case MQTT.PUBLISH: return this.yayinAl(c, bayrak, govde);
+      case MQTT.SUBSCRIBE: return this.abonele(c, bayrak, govde);
+      case MQTT.UNSUBSCRIBE: return this.aboneligiBitir(c, bayrak, govde);
+      case MQTT.PINGREQ: return this.gonder(c, Buffer.from([0xd0, 0x00]));
+      case MQTT.DISCONNECT:
+        // Temiz çıkış: vasiyet yayınlanmaz.
+        c.vasiyet = null;
+        return this.kapat(c, 'disconnect', false);
+      default:
+        throw new Error(`desteklenmeyen MQTT tipi ${tip}`);
+    }
+  }
+
+  /* ── CONNECT ───────────────────────────────────────────────────────── */
+
+  connect(c, govde) {
+    if (c.baglandi) { throw new Error('ikinci CONNECT'); }
+    const ad = dizgiOku(govde, 0);
+    let p = ad.p;
+    if (p + 4 > govde.length) { throw new Error('CONNECT kisa'); }
+    const seviye = govde[p];
+    const bayrak = govde[p + 1];
+    const surVal = govde.readUInt16BE(p + 2);
+    p += 4;
+
+    if (ad.s !== 'MQTT' || seviye !== 4) { return this.connack(c, 1, true); }
+    if (bayrak & 0x01) { throw new Error('CONNECT ayrilmis bit'); }
+
+    const vasiyetVar = (bayrak & 0x04) !== 0;
+    const vasiyetQos = (bayrak >> 3) & 0x03;
+    const vasiyetTut = (bayrak & 0x20) !== 0;
+    const kullaniciVar = (bayrak & 0x80) !== 0;
+    const parolaVar = (bayrak & 0x40) !== 0;
+    if (vasiyetQos === 3) { throw new Error('vasiyet QoS 3'); }
+    if (parolaVar && !kullaniciVar) { throw new Error('parola kullanici olmadan'); }
+
+    const kimlik = dizgiOku(govde, p);
+    p = kimlik.p;
+
+    let vasiyet = null;
+    if (vasiyetVar) {
+      const konu = dizgiOku(govde, p);
+      p = konu.p;
+      if (p + 2 > govde.length) { throw new Error('vasiyet yuku eksik'); }
+      const n = govde.readUInt16BE(p);
+      p += 2;
+      if (p + n > govde.length) { throw new Error('vasiyet yuku tasiyor'); }
+      vasiyet = { konu: konu.s, yuk: Buffer.from(govde.subarray(p, p + n)), qos: vasiyetQos, tut: vasiyetTut };
+      p += n;
+    }
+
+    let kullanici = null;
+    let parola = null;
+    if (kullaniciVar) {
+      const k = dizgiOku(govde, p);
+      kullanici = k.s;
+      p = k.p;
+    }
+    if (parolaVar) {
+      const k = dizgiOku(govde, p);
+      parola = k.s;
+      p = k.p;
+    }
+
+    if (!kimlik.s) { return this.connack(c, 2, true); }
+    if (!kullaniciVar) { return this.connack(c, 5, true); }
+    const kullaniciTamam = sabitEsit(kullanici, this.ayar.user);
+    // Yönetici: "<parola>|<64 hex anahtar>" / admin clients append their token
+    let duzParola = parola;
+    let yoneticiHash = null;
+    if (parola !== null) {
+      const m = /^(.*)\|([a-f0-9]{64})$/.exec(parola);
+      if (m) {
+        duzParola = m[1];
+        yoneticiHash = crypto.createHash('sha256').update(m[2]).digest('hex');
+      }
+    }
+    const parolaTamam = duzParola !== null && sabitEsit(duzParola, this.ayar.password);
+    if (!kullaniciTamam || !parolaTamam) {
+      this.log.warn(`CB: yanlis kullanici/parola (istemci #${c.id}, kimlik ${kimlik.s})`);
+      return this.connack(c, 4, true);
+    }
+
+    c.iid = kurulumKimligi(kimlik.s);
+    c.yoneticiHash = yoneticiHash;
+    // Engelli kurulum / IP bağlanamaz / blocked install or IP cannot connect
+    if ((c.iid && this.web.engel.install.has(c.iid)) || (c.ip && this.web.engel.ip.has(c.ip))) {
+      this.log.info(`CB: engelli istemci reddedildi ${kimlik.s}`);
+      return this.connack(c, 5, true);
+    }
+
+    // Aynı kimlik zaten bağlıysa eskisi düşürülür (vasiyeti yayınlanır).
+    // Doğrulanmış yöneticinin kimliği ise yöneticinin kendi anahtarı olmadan devralınamaz.
+    const eski = this.kimlikler.get(kimlik.s);
+    if (eski && eski !== c && this.yonetici(eski) && eski.yoneticiHash !== yoneticiHash) {
+      this.log.warn(`CB: yonetici kimligi devralma denemesi reddedildi ${kimlik.s} (${c.ip})`);
+      return this.connack(c, 2, true);
+    }
+    if (eski && eski !== c) {
+      this.log.info(`CB: ayni kimlik yeniden baglandi, eski dusuruluyor / duplicate clientId: ${kimlik.s}`);
+      this.kapat(eski, 'ayni-kimlik', true);
+    }
+
+    c.baglandi = true;
+    c.kimlik = kimlik.s;
+    c.anahtar = surVal;
+    c.vasiyet = vasiyet;
+    this.kimlikler.set(kimlik.s, c);
+    if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
+    this.connack(c, 0, false);
+    this.log.info(`CB: istemci baglandi ${kimlik.s} (aktif ${this.istemciler.size})`);
+  }
+
+  connack(c, rc, kapat) {
+    this.gonder(c, Buffer.from([0x20, 0x02, 0x00, rc]));
+    if (kapat) { this.kapat(c, `connack-${rc}`, false); }
+  }
+
+  /* ── PUBLISH ───────────────────────────────────────────────────────── */
+
+  yayinAl(c, bayrak, govde) {
+    const qos = (bayrak >> 1) & 0x03;
+    const tut = (bayrak & 0x01) !== 0;
+    if (qos === 3) { throw new Error('PUBLISH QoS 3'); }
+    if (qos === 2) { throw new Error('QoS2 desteklenmez'); }
+
+    const konu = dizgiOku(govde, 0);
+    let p = konu.p;
+    let pid = 0;
+    if (qos > 0) {
+      if (p + 2 > govde.length) { throw new Error('PUBLISH paket kimligi eksik'); }
+      pid = govde.readUInt16BE(p);
+      p += 2;
+    }
+    const yuk = govde.subarray(p);
+
+    if (konuGecerli(konu.s) && cbKonusu(konu.s) && this.yonetimIzni(c, konu.s, yuk)) {
+      const simdi = Date.now();
+      if (simdi - c.yayinPencere >= 1000) {
+        c.yayinPencere = simdi;
+        c.yayinSayi = 0;
+      }
+      c.yayinSayi += 1;
+      if (c.yayinSayi > YAYIN_LIMITI) {
+        c.dusen += 1;
+        this.sayac.hizDusen += 1;
+      } else {
+        this.yay(konu.s, yuk, qos, tut);
+      }
+    }
+    // Geçersiz/chwi dışı konular yok sayılır; QoS1 yine de onaylanır.
+
+    if (qos === 1) {
+      const onay = Buffer.alloc(4);
+      onay[0] = 0x40;
+      onay[1] = 0x02;
+      onay.writeUInt16BE(pid, 2);
+      this.gonder(c, onay);
+    }
+  }
+
+  /**
+   * Yönetim denetimi: false → yayın iletilmez (QoS1 yine onaylanır).
+   *  • Yöneticinin konuları (chwi/p/<id>, chwi/a/<k>/<id>) başka bağlantıdan yayınlanamaz.
+   *  • Presence'taki ad engelli ya da izinsiz korumalı ise istemci düşürülür.
+   *  • Mandaldan düşürülen istemcinin sesi, 1,5 sn susana kadar atılır.
+   */
+  yonetimIzni(c, konu, yuk) {
+    const s = konuSahibi(konu);
+    if (!s) { return true; }
+    if (s.id !== c.iid && this.yoneticiSahibi(s.id, c)) {
+      c.dusen += 1;
+      return false;
+    }
+    // İstemci kimliği "chwi-<id>" biçiminde değilse (diğer CB uygulamaları) kurulum kimliği
+    // ilk presence konusundan öğrenilir (listeleme, kesme ve engel için).
+    if (!c.iid && s.tur === 'p' && /^[A-Za-z0-9_-]{8,64}$/.test(s.id)) { c.iid = s.id; }
+    if (s.tur === 'p') {
+      if (yuk.length === 0) { c.tx = false; return true; }
+      let j = null;
+      try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { j = null; }
+      if (j && typeof j === 'object') {
+        const ad = typeof j.name === 'string' ? j.name.slice(0, 40) : '';
+        const neden = this.adYasak(c, ad);
+        if (neden) {
+          this.log.info(`CB: istemci dusuruldu ${c.kimlik} (${neden}: ${ad})`);
+          setImmediate(() => this.kapat(c, neden, true));
+          return false;
+        }
+        if (s.id === c.iid) {
+          c.ad = ad;
+          c.kanal = Number.isFinite(Number(j.ch)) ? Number(j.ch) : c.kanal;
+          c.tx = j.tx === true;
+        }
+      }
+      return true;
+    }
+    // Ses / audio
+    const simdi = Date.now();
+    if (c.kesik) {
+      if (simdi - c.sonSes > SES_SUSMA_MS) {
+        c.kesik = false;            // istemci sustu: yeni yayın serbest
+      } else {
+        c.sonSes = simdi;
+        c.dusen += 1;
+        return false;
+      }
+    }
+    c.sonSes = simdi;
+    return true;
+  }
+
+  /**
+   * Bir yayını tutar (gerekirse) ve abonelere iletir.
+   * qos: yayıncının QoS'u. Giden QoS daima 0'dır (bkz. başlık notu).
+   */
+  yay(konu, yuk, qos, tut) {
+    this.sayac.yayin += 1;
+
+    if (tut) {
+      if (yuk.length === 0) {
+        this.tutulan.delete(konu);
+      } else {
+        if (!this.tutulan.has(konu) && this.tutulan.size >= TUTMA_MAKS) {
+          this.tutulanSuprur(true);
+        }
+        if (this.tutulan.size < TUTMA_MAKS || this.tutulan.has(konu)) {
+          this.tutulan.set(konu, { yuk: Buffer.from(yuk), qos, ts: Date.now() });
+        }
+      }
+    }
+
+    // Boş yük tutulan mesajı siler; kendisi abonelere yine de "boş" olarak gider.
+    const paket = mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), yuk]));
+    if (paket.length > MAX_MQTT_PAKET + 8) { return; }
+    const kare = wsKare(0x2, paket);
+
+    for (const alici of this.istemciler) {
+      if (!alici.baglandi || alici.kapali) { continue; }
+      let enYuksek = -1;
+      for (const [f, verilen] of alici.abonelikler) {
+        if (verilen > enYuksek && eslesir(f, konu)) { enYuksek = verilen; }
+      }
+      if (enYuksek < 0) { continue; }
+      // Giden QoS = min(yayın, abonelik), ama 1 → 0 indirgenir.
+      if (konu.startsWith(`${ONEK}a/`) && alici.soket.writableLength > TIKANMA_ESIGI) {
+        alici.dusen += 1;
+        this.sayac.tikanmaDusen += 1;
+        continue;
+      }
+      this.gonderSoket(alici, kare);
+    }
+  }
+
+  /* ── SUBSCRIBE / UNSUBSCRIBE ───────────────────────────────────────── */
+
+  abonele(c, bayrak, govde) {
+    if (bayrak !== 0x02) { throw new Error('SUBSCRIBE bayragi hatali'); }
+    if (govde.length < 2) { throw new Error('SUBSCRIBE kisa'); }
+    const pid = govde.readUInt16BE(0);
+    let p = 2;
+    const kodlar = [];
+    const verilenler = [];
+
+    while (p < govde.length) {
+      const f = dizgiOku(govde, p);
+      p = f.p;
+      if (p >= govde.length) { throw new Error('SUBSCRIBE QoS eksik'); }
+      const istenen = govde[p] & 0x03;
+      p += 1;
+      if (istenen === 3) { throw new Error('SUBSCRIBE QoS 3'); }
+
+      const ilkSeviye = f.s.split('/')[0];
+      const izinli = ilkSeviye === 'chwi' || ilkSeviye === '+' || ilkSeviye === '#';
+      if (!filtreGecerli(f.s) || !izinli) {
+        kodlar.push(0x80);
+        continue;
+      }
+      if (!c.abonelikler.has(f.s) && c.abonelikler.size >= MAX_ABONELIK) {
+        kodlar.push(0x80);
+        continue;
+      }
+      const verilen = Math.min(istenen, 1);
+      c.abonelikler.set(f.s, verilen);
+      kodlar.push(verilen);
+      verilenler.push(f.s);
+    }
+
+    if (kodlar.length === 0) { throw new Error('SUBSCRIBE bos'); }
+
+    const ack = Buffer.concat([Buffer.from([0x90]), kalanUzunluk(2 + kodlar.length),
+      Buffer.from([pid >> 8, pid & 0xff]), Buffer.from(kodlar)]);
+    this.gonder(c, ack);
+
+    // SUBACK'ten sonra eşleşen tutulan mesajları gönder.
+    for (const f of verilenler) { this.tutulanlariGonder(c, f); }
+  }
+
+  tutulanlariGonder(c, filtre) {
+    this.tutulanSuprur(false);
+    for (const [konu, kayit] of this.tutulan) {
+      if (c.kapali) { return; }
+      if (!eslesir(filtre, konu)) { continue; }
+      const paket = mqttPaket(0x31, Buffer.concat([mqttDizgi(konu), kayit.yuk]));
+      this.gonderSoket(c, wsKare(0x2, paket));
+    }
+  }
+
+  aboneligiBitir(c, bayrak, govde) {
+    if (bayrak !== 0x02) { throw new Error('UNSUBSCRIBE bayragi hatali'); }
+    if (govde.length < 2) { throw new Error('UNSUBSCRIBE kisa'); }
+    const pid = govde.readUInt16BE(0);
+    let p = 2;
+    while (p < govde.length) {
+      const f = dizgiOku(govde, p);
+      p = f.p;
+      c.abonelikler.delete(f.s);
+    }
+    this.gonder(c, Buffer.from([0xb0, 0x02, pid >> 8, pid & 0xff]));
+  }
+
+  /* ── Tutulan mesajlar: süre sonu ───────────────────────────────────── */
+
+  /** Süresi dolanları siler. zorla=true iken kapasite için bir miktar da yer açar. */
+  tutulanSuprur(zorla) {
+    const simdi = Date.now();
+    for (const [konu, kayit] of this.tutulan) {
+      if (simdi - kayit.ts > TUTMA_TTL_MS) { this.tutulan.delete(konu); }
+    }
+    if (zorla && this.tutulan.size >= TUTMA_MAKS) {
+      // Kapasite dolduysa en eski kayıtlardan birkaçını at (nadir durum).
+      let sayi = 0;
+      for (const konu of this.tutulan.keys()) {
+        this.tutulan.delete(konu);
+        sayi += 1;
+        if (sayi >= 100) { break; }
+      }
+    }
+  }
+
+  /* ── Gönderme, kapatma, süpürme ────────────────────────────────────── */
+
+  gonder(c, paket) {
+    this.gonderSoket(c, wsKare(0x2, paket));
+  }
+
+  /**
+   * Bir istemciyi kapatır. vasiyetYayinla=false ise vasiyet (will) yayınlanmaz
+   * (temiz DISCONNECT ya da kimlik sızıntısı yok). `kapanisKodu` varsa WebSocket
+   * kapatma çerçevesi gönderilir.
+   */
+  kapat(c, neden, vasiyetYayinla, kapanisKodu) {
+    if (c.kapali) { return; }
+    c.kapali = true;
+    if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
+    this.istemciler.delete(c);
+    if (c.kimlik && this.kimlikler.get(c.kimlik) === c) { this.kimlikler.delete(c.kimlik); }
+
+    if (vasiyetYayinla && c.vasiyet) {
+      const v = c.vasiyet;
+      c.vasiyet = null;
+      try {
+        if (v.tut) {
+          this.yay(v.konu, v.yuk, v.qos, true);
+        } else {
+          this.yay(v.konu, v.yuk, v.qos, false);
+        }
+      } catch (err) {
+        this.log.warn(`CB: vasiyet yayini basarisiz / will publish failed: ${err.message}`);
+      }
+    }
+
+    if (c.baglandi) {
+      this.log.info(`CB: istemci ayrildi ${c.kimlik || c.id} (${neden}, dusen ${c.dusen})`);
+    } else {
+      this.log.debug(`CB: baglanmadan kapandi #${c.id} (${neden})`);
+    }
+
+    try {
+      if (kapanisKodu) {
+        c.soket.end(wsKare(0x8, kapanisKodu), () => { /* yazıldı */ });
+      } else {
+        c.soket.end();
+      }
+    } catch (err) { /* yok */ }
+    const yikici = setTimeout(() => { try { c.soket.destroy(); } catch (e) { /* yok */ } }, 1000);
+    if (yikici.unref) { yikici.unref(); }
+  }
+
+  /** 1 sn'de bir: keepalive aşımı, bağlanmamış istemciler, süresi dolan tutulanlar. */
+  supur() {
+    const simdi = Date.now();
+    for (const c of Array.from(this.istemciler)) {
+      if (c.kapali) { continue; }
+      if (c.baglandi && c.anahtar > 0 && simdi - c.gorulen > c.anahtar * 1500) {
+        this.kapat(c, 'keepalive-zaman-asimi', true);
+      } else if (!c.baglandi && simdi - c.kurulan > CONNECT_MS) {
+        this.kapat(c, 'connect-zaman-asimi', false);
+      }
+    }
+    this.tutulanSuprur(false);
+  }
+
+  durum() {
+    return {
+      istemci: this.istemciler.size,
+      tutulan: this.tutulan.size,
+      yayin: this.sayac.yayin,
+      hizDusen: this.sayac.hizDusen,
+      tikanmaDusen: this.sayac.tikanmaDusen,
+    };
+  }
+}
+
+/* ══ Demultiplexer ═══════════════════════════════════════════════════════════ */
+
+/**
+ * Soketten ilk ≥4 baytı (ya da SNIFF_MS zaman aşımını) bekler.
+ * onBitti(durum, tampon): durum 'ok' | 'zaman-asimi' | 'kapandi'.
+ */
+function sniff(soket, onBitti) {
+  let tampon = Buffer.alloc(0);
+  let bitti = false;
+  let zamanlayici = null;
+
+  const bitir = (durum) => {
+    if (bitti) { return; }
+    bitti = true;
+    clearTimeout(zamanlayici);
+    soket.removeListener('readable', okunabilir);
+    soket.removeListener('error', hata);
+    soket.removeListener('close', kapandi);
+    soket.removeListener('end', kapandi);
+    onBitti(durum, tampon);
+  };
+  const okunabilir = () => {
+    for (;;) {
+      const parca = soket.read();
+      if (parca === null) { break; }
+      tampon = Buffer.concat([tampon, parca]);
+      if (tampon.length >= 4) { bitir('ok'); return; }
+    }
+  };
+  const hata = () => bitir('kapandi');
+  const kapandi = () => bitir('kapandi');
+
+  zamanlayici = setTimeout(() => bitir('zaman-asimi'), SNIFF_MS);
+  soket.on('readable', okunabilir);
+  soket.on('error', hata);
+  soket.on('close', kapandi);
+  soket.on('end', kapandi);
+  okunabilir();
+}
+
+/**
+ * Orijinal 'connection' dinleyicilerini AYNEN çağırır. Okunan bayt geri konur.
+ */
+function dvpxeVer(srv, dinleyiciler, soket, tampon) {
+  if (tampon && tampon.length) { soket.unshift(tampon); }
+  for (const fn of dinleyiciler) { fn.call(srv, soket); }
+  // Sniff 'readable' dinleyicisini kullandığı için akış "akmıyor" durumunda kalmış
+  // olabilir; DVPX 'data' dinleyicisi ekledi ise akışı başlat.
+  if (soket.listenerCount('data') > 0 && soket.readableFlowing !== true) {
+    soket.resume();
+  }
+}
+
+/** TCP sunucusunun 'connection' dinleyicilerini değiştirir. */
+function demuxKur(srv, araci, ayar, log) {
+  const dinleyiciler = srv.rawListeners('connection');
+  srv.removeAllListeners('connection');
+
+  const tlsYolu = (soket, ilk) => {
+    if (!ayar.tlsCtx) {
+      log.debug('CB: TLS istendi ama sertifika yok; baglanti kapatiliyor');
+      soket.destroy();
+      return;
+    }
+    soket.unshift(ilk);
+    soket.on('error', () => { try { soket.destroy(); } catch (e) { /* yok */ } });
+    const ts = new tls.TLSSocket(soket, { isServer: true, secureContext: ayar.tlsCtx });
+    ts.on('error', () => { try { ts.destroy(); } catch (e) { /* yok */ } });
+    sniff(ts, (durum, t2) => {
+      if (durum === 'kapandi') { try { ts.destroy(); } catch (e) { /* yok */ } return; }
+      if (t2.length >= 4 && t2.toString('latin1', 0, 4) === 'GET ') {
+        araci.kabulEt(ts, t2);
+      } else {
+        dvpxeVer(srv, dinleyiciler, ts, t2);
+      }
+    });
+  };
+
+  srv.on('connection', (soket) => {
+    try {
+      sniff(soket, (durum, tampon) => {
+        if (durum === 'kapandi') { try { soket.destroy(); } catch (e) { /* yok */ } return; }
+        if (tampon.length > 0 && tampon[0] === 0x16) {
+          tlsYolu(soket, tampon);
+          return;
+        }
+        if (tampon.length >= 4 && tampon.toString('latin1', 0, 4) === 'GET ') {
+          araci.kabulEt(soket, tampon);
+          return;
+        }
+        dvpxeVer(srv, dinleyiciler, soket, tampon);
+      });
+    } catch (err) {
+      log.warn(`CB: demux hatasi / demux error: ${err.message}`);
+      try { soket.destroy(); } catch (e) { /* yok */ }
+    }
+  });
+}
+
+/**
+ * CB aracısını başlatır. TCP sunucusunu (tcp nesnesinin ilk seviye
+ * özelliklerinden biri net.Server) bulur ve bağlantı demultiplexer'ını kurar.
+ *
+ * @param {{tcp: object, cfg: object, log: object}} o
+ * @returns {CbAraci|null} sunucu bulunamazsa ya da cb.enabled=false ise null
+ */
+function cbBaslat({ tcp, cfg, log: ham }) {
+  const log = guvenliLog(ham);
+
+  const ayar = okuAyar(cfg, log);
+  if (!ayar.enabled) {
+    log.info('CB aracisi kapali (cb.enabled=false)');
+    return null;
+  }
+
+  const srv = netSunucuBul(tcp);
+  if (!srv) {
+    log.warn('CB aracisi: TCP sunucusu bulunamadi; CB devre disi / TCP server not found');
+    return null;
+  }
+
+  const araci = new CbAraci(ayar, log);
+  demuxKur(srv, araci, ayar, log);
+  araci.basla();
+
+  log.info(`CB aracisi hazir: ayni port (TCP), kullanici "${ayar.user}", `
+    + `en fazla ${ayar.maxClients} istemci, TLS ${ayar.tlsCtx ? 'acik' : 'kapali'}`);
+  return araci;
+}
+
+module.exports = { cbBaslat };

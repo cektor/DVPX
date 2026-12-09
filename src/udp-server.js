@@ -16,6 +16,10 @@ const dgram = require('dgram');
 const { createLogger } = require('./logger');
 const packet = require('./packet');
 const { PeerManager } = require('./peers');
+// ESSID ekini ayiklayan tek gercek kaynak control.js'tedir; kimlik
+// karsilastirmalari (acil uyari onceligi) ayni kurali kullanmalidir, yoksa
+// ikinci telsigiyle baglanan anons istasyonu kendi uyarisini geri alirdi.
+const { baseDmrId } = require('./control');
 
 const log = createLogger('udp');
 
@@ -36,6 +40,45 @@ class UdpServer {
      * null ise reflektor tek basina calisir; davranis eskisiyle birebir aynidir.
      */
     this.peers = null;
+    /**
+     * Canli dinleme sunucusu (index.js tarafindan verilir).
+     *
+     * null ise hicbir sey degismez: dinleyici yoksa ses yolu eskisiyle
+     * BIREBIR ayni calisir. Dagitim, abone dongusunden ONCE yapilir — cunku
+     * bir web dinleyicisi TG'ye abone bir istemci DEGILDIR ve o dongude yer
+     * almaz.
+     */
+    /*
+     * ADI NEDEN `listen` DEGIL? Bu sinifin `listen()` METODU var (UDP soketini
+     * baglar). Ayni adi bir ornek ozelligine vermek o metodu GOLGELER ve
+     * `udp.listen()` cagrisi "listen is not a function" ile coker — reflektor
+     * acilista surekli yeniden baslar. Alan adlari metot adlariyla
+     * CAKISMAMALIDIR.
+     */
+    this.dinleme = null;
+
+    /**
+     * ACIL DURUM UYARISI durumu.
+     *
+     * Acil TG'de yayin basladiginda, panelde secili TG'lerde:
+     *   - o an konusanlarin paketleri DUSURULUR (oncelik),
+     *   - acil yayinin ilk `seconds` saniyesi (uyari tonu) o gruplara
+     *     KOPYALANIR.
+     *
+     * Kopyalama, Opus yukune DOKUNMADAN yalnizca basligi yeniden yazarak
+     * yapilir (packet.build) — bu sinifin "yuku asla acma" ilkesi korunur.
+     *
+     * `bitis` sifirsa uyari etkin degildir. Zamanla sonlanir; PTT_OFF gelirse
+     * erken kapanir. Zaman asimina GUVENILIR: PTT_OFF kaybolsa bile diger
+     * gruplar sonsuza kadar susturulmus kalmaz.
+     */
+    this.acil = {
+      bitis: 0,          // ms epoch; 0 = kapali
+      kaynakId: 0,       // uyariyi tetikleyen DMR ID
+      hedefler: [],      // kopya gonderilecek TG numaralari
+      seq: 0,            // kopyalarin kendi sira numarasi
+      acikMi: false,     // hedeflere PTT_ON gonderildi mi
+    };
 
     this.stats = {
       received: 0,
@@ -55,6 +98,13 @@ class UdpServer {
       peerOut: 0,
       peerNoSub: 0,
       peerTgClosed: 0,
+      // Web dinleyicilerine dagitilan ses cercevesi (panel ▶ dugmesi).
+      listenOut: 0,
+      // Yayin kilidi olan TG'ye yetkisiz yayin denemesi.
+      txDenied: 0,
+      // Acil uyari: kopyalanan cerceve ve onceligin susturdugu paket.
+      alertOut: 0,
+      alertPreempted: 0,
     };
   }
 
@@ -438,6 +488,31 @@ class UdpServer {
       return;
     }
 
+    /* Uyari penceresi acikken kopruden gelen baska konusmalar da susturulur;
+     * aksi halde oncelik yalnizca YEREL konusmacilara uygulanir ve uzaktaki
+     * biri uyari tonunun ustune konusabilirdi. */
+    if (this.acilSusturuluyorMu(header.targetId, header.sourceId)) {
+      this.stats.alertPreempted += 1;
+      return;
+    }
+
+    /* Acil yayin baska bir reflektorde yapiliyor olabilir. Uyari kopyasini
+     * HER reflektor KENDI abonelerine kendisi uretir: kopyalari peer'lara da
+     * yollamak, ayni tonun karsi tarafta iki kez calmasina yol acardi. */
+    this.acilIsle(inner, header);
+
+    /* Panelden dinleyenler KOPRULENEN sesi de duymalidir: konusan kisi baska
+     * bir reflektorde olabilir. Bu satir da abone kontrolunden ONCE gelir —
+     * yerelde hic abone olmasa bile dinleyici sesi alir. */
+    if (this.dinleme && this.dinleme.dinleyenVar(header.targetId)) {
+      // Karsi reflektorun kullanicisiyiz: cagri isareti bizde YOK, yalnizca
+      // kaynak DMR ID var. Panel arayuzu bunu "#1234567" diye gosterir.
+      this.dinleme.dagit(header, inner, '');
+      if (header.packetType === packet.PACKET_TYPE.VOICE) {
+        this.stats.listenOut += 1;
+      }
+    }
+
     const subs = this.sessions.subscribersOf(header.targetId);
     if (!subs || !subs.size) {
       this.stats.peerNoSub += 1;
@@ -473,6 +548,40 @@ class UdpServer {
       return;
     }
 
+    /* ── YAYIN KILIDI ──────────────────────────────────────────────────────
+     * Kilitli TG'de yalnizca panelde listelenen kimlikler konusabilir.
+     * DINLEMEK serbesttir: abonelik reddedilmez, yalnizca gonderilen ses
+     * dusurulur. Istemciye TCP uzerinden bir kez bildirilir ki kullanici
+     * "mikrofonum bozuk mu?" diye aramasin. */
+    if (typeof this.db.mayTransmit === 'function'
+        && !this.db.mayTransmit(session.dmrId, header.targetId)) {
+      this.stats.txDenied += 1;
+      this.stats.dropped += 1;
+      if (header.packetType === packet.PACKET_TYPE.PTT_ON) {
+        log.info(`TX reddedildi (kilitli TG): ${session.label} → TG ${header.targetId}`);
+        if (typeof this.onTxDenied === 'function') {
+          try {
+            this.onTxDenied(session, header.targetId);
+          } catch (err) {
+            log.debug(`txDenied kancasi hatasi: ${err.message}`);
+          }
+        }
+      }
+      return;
+    }
+
+    /* ── ACIL DURUM ONCELIGI ───────────────────────────────────────────────
+     * Uyari penceresi acikken hedef gruplarda BASKASI konusamaz: uyari tonu
+     * baska bir konusmanin ustune binerse ikisi de anlasilmaz olurdu. */
+    if (this.acilSusturuluyorMu(header.targetId, header.sourceId)) {
+      this.stats.alertPreempted += 1;
+      this.stats.dropped += 1;
+      return;
+    }
+
+    // Acil TG'de yayin mi basliyor? Oyleyse uyariyi tetikle/surdur.
+    this.acilIsle(msg, header);
+
     /* ── Diger reflektorlere ilet ──────────────────────────────────────────
      * TG'ler ag genelinde ORTAKTIR: baska bir reflektorde ayni TG'de olan
      * kullanicilar da bu sesi duymalidir. Bu cagri, yerel dinleyici SAYISINA
@@ -482,6 +591,20 @@ class UdpServer {
     if (this.peers) {
       this.peers.yayinla(msg, header);
       this.stats.peerOut += 1;
+    }
+
+    /* ── Panelden dinleyen yoneticilere dagit ──────────────────────────────
+     * Bu cagri, YEREL ABONE SAYISINA BAKILMADAN once yapilir. Neden? Bir web
+     * dinleyicisi TG'ye abone bir DVPX istemcisi DEGILDIR; asagidaki
+     * `subs.size < 2` erken cikisi onu gormez. Dagitimi oraya birakmak,
+     * "reflektorde baska kimse yokken panelden dinleyen kisi hicbir sey duymaz"
+     * demek olurdu — tam olarak dinlemek istedigi durum.
+     * ─────────────────────────────────────────────────────────────────────── */
+    if (this.dinleme && this.dinleme.dinleyenVar(header.targetId)) {
+      this.dinleme.dagit(header, msg, session.callsign);
+      if (header.packetType === packet.PACKET_TYPE.VOICE) {
+        this.stats.listenOut += 1;
+      }
     }
 
     const subs = this.sessions.subscribersOf(header.targetId);
@@ -496,6 +619,161 @@ class UdpServer {
         continue;
       }
       this.send(msg, peer.udpPort, peer.udpAddress, session);
+    }
+  }
+
+  /* ══ ACIL DURUM UYARISI ═══════════════════════════════════════════════ */
+
+  /** Panelden gelen acil uyarı ayarı (yoksa kapalı sayılır). */
+  acilAyar() {
+    const a = this.db && this.db.emergency;
+    return (a && a.enabled && a.tg > 0 && Array.isArray(a.targets) && a.targets.length)
+      ? a : null;
+  }
+
+  /**
+   * Bu paket, açık bir uyarı penceresi yüzünden düşürülmeli mi?
+   *
+   * Uyarıyı BAŞLATAN kaynağın kendi paketleri elbette geçer; yalnızca hedef
+   * gruplardaki DİĞER konuşmacılar susturulur.
+   */
+  acilSusturuluyorMu(targetId, sourceId) {
+    if (!this.acil.bitis) {
+      return false;
+    }
+    if (Date.now() >= this.acil.bitis) {
+      this.acilBitir();
+      return false;
+    }
+    if (baseDmrId(sourceId) === baseDmrId(this.acil.kaynakId)) {
+      return false;
+    }
+    return this.acil.hedefler.includes(Number(targetId));
+  }
+
+  /**
+   * Acil TG'ye giden paketi işler: pencereyi açar ve tonu hedeflere kopyalar.
+   *
+   * Kopyalanan yalnızca yayının İLK `seconds` saniyesidir — yani anons
+   * servisinin yayın başına koyduğu acil durum tonu. Anonsun tamamını her
+   * gruba basmak bütün ağı 15-20 saniye meşgul ederdi; amaç kullanıcıyı ACİL
+   * grubuna yönlendirmek, orada zaten anonsun kendisi var.
+   */
+  acilIsle(msg, header) {
+    const ayar = this.acilAyar();
+    if (!ayar || Number(header.targetId) !== Number(ayar.tg)) {
+      return;
+    }
+
+    const now = Date.now();
+    const PT = packet.PACKET_TYPE;
+
+    if (header.packetType === PT.PTT_ON || (!this.acil.bitis && header.packetType === PT.VOICE)) {
+      // PTT_ON kaybolsa bile ilk ses paketi pencereyi açar (UDP'ye dayanıklı).
+      this.acilBaslat(ayar, header, now);
+      if (header.packetType === PT.PTT_ON) {
+        return;                       // PTT_ON kopyaları acilBaslat'ta gitti
+      }
+    }
+
+    if (!this.acil.bitis) {
+      return;
+    }
+    if (now >= this.acil.bitis) {
+      this.acilBitir();
+      return;
+    }
+    if (header.packetType === PT.PTT_OFF) {
+      this.acilBitir();               // yayın erken bitti: hedefleri serbest bırak
+      return;
+    }
+    if (header.packetType !== PT.VOICE) {
+      return;
+    }
+
+    const yuk = packet.payloadSlice(msg);
+    for (const hedef of this.acil.hedefler) {
+      this.acilGonder(hedef, PT.VOICE, header.sourceId, this.acil.seq, yuk);
+    }
+    this.acil.seq = (this.acil.seq + 1) & 0xffff;
+    this.stats.alertOut += 1;
+  }
+
+  acilBaslat(ayar, header, now) {
+    this.acil = {
+      bitis: now + ayar.seconds * 1000,
+      kaynakId: Number(header.sourceId) || 0,
+      hedefler: ayar.targets.slice(),
+      seq: 0,
+      acikMi: true,
+    };
+    log.info(`ACIL UYARI: TG ${ayar.tg} yayini → ${ayar.targets.join(', ')} `
+      + `gruplarina ${ayar.seconds} sn ton, digerleri susturuldu`);
+    for (const hedef of this.acil.hedefler) {
+      this.acilGonder(hedef, packet.PACKET_TYPE.PTT_ON, header.sourceId, 0, Buffer.alloc(0));
+    }
+  }
+
+  acilBitir() {
+    if (!this.acil.bitis) {
+      return;
+    }
+    const { hedefler, kaynakId, seq, acikMi } = this.acil;
+    this.acil = { bitis: 0, kaynakId: 0, hedefler: [], seq: 0, acikMi: false };
+    if (!acikMi) {
+      return;
+    }
+    // PTT_OFF: alıcı akışı kapatsın, jitter tamponu boşalsın. Kaybolursa
+    // istemci 1.2 sn sonra kendisi kapatır ama beklemesinin anlamı yok.
+    for (const hedef of hedefler) {
+      this.acilGonder(hedef, packet.PACKET_TYPE.PTT_OFF, kaynakId, seq, Buffer.alloc(0));
+    }
+  }
+
+  /** Uyarı kopyasını tek bir hedef TG'nin abonelerine (ve dinleyicilere) yollar. */
+  acilGonder(hedefTg, paketTipi, sourceId, seq, yuk) {
+    const kopya = packet.build({
+      callType: packet.CALL_TYPE.TALKGROUP,
+      packetType: paketTipi,
+      sourceId,
+      targetId: hedefTg,
+      seqNum: seq,
+      payload: yuk,
+    });
+
+    // Sahte bir başlık: dinleme sunucusu hedef TG'yi bundan okur.
+    if (this.dinleme && this.dinleme.dinleyenVar(hedefTg)) {
+      this.dinleme.dagit(
+        { callType: packet.CALL_TYPE.TALKGROUP, packetType: paketTipi, sourceId, targetId: hedefTg, seqNum: seq },
+        kopya,
+        'ACIL'
+      );
+    }
+
+    const subs = this.sessions.subscribersOf(hedefTg);
+    if (!subs || !subs.size) {
+      return;
+    }
+    const ayar = this.acilAyar();
+    for (const s of subs) {
+      if (!s.registered) {
+        continue;
+      }
+      // Uyarıyı tetikleyen istasyonun kendisine geri yollamayız.
+      if (baseDmrId(s.dmrId) === baseDmrId(sourceId)) {
+        continue;
+      }
+      /* ACİL GRUBU ZATEN DİNLEYENE UYARI GÖNDERİLMEZ.
+       *
+       * Bir kişi hem TG 90112'ye hem uyarı gönderilen bir gruba abone
+       * olabilir (istemciler birden çok gruba abone olur). O kişiye kopyayı da
+       * yollarsak aynı anda İKİ akış alır: bir yanda anonsun kendisi, öbür
+       * yanda uyarı tonu. İkisi üst üste binince ikisi de anlaşılmaz olur —
+       * üstelik anonsu duyan kişinin uyarıya zaten ihtiyacı yoktur. */
+      if (ayar && s.subscriptions && s.subscriptions.has(Number(ayar.tg))) {
+        continue;
+      }
+      this.send(kopya, s.udpPort, s.udpAddress, null);
     }
   }
 
