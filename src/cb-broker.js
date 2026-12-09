@@ -57,6 +57,7 @@
  * YÖNETİM (Digi CB web eşitlemesi, isteğe bağlı — cb.webSync {url, token, intervalMs}):
  *   Birkaç saniyede bir web'deki api/broker-sync.php'ye bağlı istemciler (kurulum
  *   kimliği, takma ad, gerçek IP, kanal, TX) bildirilir; yanıtla gelen komutlar uygulanır:
+ *   • msg: kişiye özel mesaj bekleyen istemci "chwi/x/<kurulum>" ile dürtülür.
  *   • kick: istemci düşürülür.  • unlatch: o anki yayını kesilir (ses çerçeveleri, istemci
  *     1,5 sn susana kadar atılır).  • blocks: engelli kurulum / IP bağlanamaz, engelli ad düşer.
  *   • protected/admins: korumalı (yönetici) ad yalnız geçerli yönetici anahtarıyla kullanılır.
@@ -472,10 +473,13 @@ class CbAraci {
 
       const kes = new Set(dizi(j.kick));
       const dusur = new Set(dizi(j.unlatch));
+      const mesaj = new Set(dizi(j.msg));
       for (const c of Array.from(this.istemciler)) {
         if (!c.baglandi || c.kapali) { continue; }
         // Mandaldan düşür: süren yayın kesilir, uygulama dürtülür (TX'i kendisi de bırakır).
         if (c.iid && dusur.has(c.iid)) { this.dusur(c); }
+        // Kişiye özel yönetici mesajı bekliyor: uygulama dürtülür, msg.php'den hemen alır.
+        if (c.iid && mesaj.has(c.iid)) { this.durt(c, 'm'); }
         let neden = null;
         if (c.iid && kes.has(c.iid)) { neden = 'yonetici-kesti'; }
         else if (c.iid && this.web.engel.install.has(c.iid)) { neden = 'engelli-kurulum'; }
@@ -934,6 +938,8 @@ class CbAraci {
       const tur = yuk.toString('utf8', 0, Math.min(yuk.length, 4));
       for (const h of Array.from(this.istemciler)) {
         if (h.iid !== hedef || !h.baglandi || h.kapali) { continue; }
+        // 'm': kişiye özel mesaj var — yalnız dürtülür (yöneticiye de gönderilebilir).
+        if (tur === 'm') { this.durt(h, 'm'); continue; }
         // Yönetici hedef olamaz: yalnız şu an korumalı adı kullanan (anahtarı olup başka adla yayın yapan değil).
         if (h.ad && this.web.korunan.has(adIskeleti(h.ad))) { continue; }
         if (tur === 'u') { this.dusur(h); } else if (tur === 'k') { this.kesDurt(h, 'yonetici-kesti'); }
