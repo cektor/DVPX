@@ -76,6 +76,8 @@ const https = require('https');
 /* ── Sabitler ─────────────────────────────────────────────────────────────── */
 
 const ONEK = 'chwi/';
+const KES_GECIKME_MS = 400;
+const DUSUR_TEKRAR_MS = 5000; // aynı mandaldan düşürme komutunun ikinci kez uygulanmadığı süre   // kesmeden önce dürtmenin istemciye ulaşması için
 const MAX_FRAME = 64 * 1024;
 const MAX_MQTT_PAKET = 64 * 1024;
 const MAX_MQTT_TAMPON = 128 * 1024;
@@ -345,6 +347,43 @@ class CbAraci {
     return c && c !== haric && !c.kapali && this.yonetici(c) ? c : null;
   }
 
+  /**
+   * Yönetici dürtmesi: istemcinin kendi "chwi/x/<kurulum>" konusuna komut harfi ('u' mandaldan düşür,
+   * 'k' kes/engel) gönderilir; uygulama ctl.php'yi hemen sorar (yetki web bayrağındadır).
+   */
+  durt(c, tur) {
+    if (!c.iid || !c.baglandi || c.kapali) { return; }
+    const konu = `${ONEK}x/${c.iid}`;
+    let abone = false;
+    for (const f of c.abonelikler.keys()) { if (eslesir(f, konu)) { abone = true; break; } }
+    if (!abone) { return; }
+    this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), Buffer.from(tur, 'utf8')]))));
+  }
+
+  /** Mandaldan düşür: istemcinin süren/sonraki 1,5 sn'lik sesi atılır, uygulamaya dürtme gider. */
+  dusur(c) {
+    const simdi = Date.now();
+    // Aynı komut hem yöneticinin dürtmesiyle hem web eşitlemesiyle gelir: ikincisi yeni yayını kesmesin.
+    if (simdi - c.dusurZaman < DUSUR_TEKRAR_MS) { return; }
+    c.dusurZaman = simdi;
+    if (c.tx || simdi - c.sonSes < SES_SUSMA_MS) {
+      c.kesik = true;
+      c.sonSes = simdi;
+    }
+    this.durt(c, 'u');
+    this.log.info(`CB: yonetici mandaldan dusurdu ${c.kimlik}`);
+  }
+
+  /** Kes: uygulamaya dürtme gider (kesme/engel iletisini web'den alsın), kısa süre sonra bağlantı kapanır. */
+  kesDurt(c, neden) {
+    if (c.kapali || c.kesiliyor) { return; }
+    c.kesiliyor = true;
+    this.durt(c, 'k');
+    this.log.info(`CB: istemci dusuruldu ${c.kimlik} (${neden})`);
+    const t = setTimeout(() => this.kapat(c, neden, true), KES_GECIKME_MS);
+    if (t.unref) { t.unref(); }
+  }
+
   /** Ad bu istemci için yasak mı? (engelli ad ya da yönetici anahtarı olmadan korumalı ad) */
   adYasak(c, ad) {
     if (!ad) { return null; }
@@ -435,20 +474,14 @@ class CbAraci {
       const dusur = new Set(dizi(j.unlatch));
       for (const c of Array.from(this.istemciler)) {
         if (!c.baglandi || c.kapali) { continue; }
-        // Yalnız şu an yayın yapan istemci kesilir; sonraki yeni yayını serbesttir.
-        if (c.iid && dusur.has(c.iid) && Date.now() - c.sonSes < SES_SUSMA_MS) {
-          c.kesik = true;
-          this.log.info(`CB: yonetici mandaldan dusurdu ${c.kimlik}`);
-        }
+        // Mandaldan düşür: süren yayın kesilir, uygulama dürtülür (TX'i kendisi de bırakır).
+        if (c.iid && dusur.has(c.iid)) { this.dusur(c); }
         let neden = null;
         if (c.iid && kes.has(c.iid)) { neden = 'yonetici-kesti'; }
         else if (c.iid && this.web.engel.install.has(c.iid)) { neden = 'engelli-kurulum'; }
         else if (c.ip && this.web.engel.ip.has(c.ip)) { neden = 'engelli-ip'; }
         else { neden = this.adYasak(c, c.ad); }
-        if (neden) {
-          this.log.info(`CB: istemci dusuruldu ${c.kimlik} (${neden})`);
-          this.kapat(c, neden, true);
-        }
+        if (neden) { this.kesDurt(c, neden); }
       }
     } catch (err) {
       this.log.warn(`CB: esitleme yaniti islenemedi: ${err.message}`);
@@ -495,6 +528,8 @@ class CbAraci {
         tx: false,
         yoneticiHash: null, // MQTT parolasındaki yönetici anahtarının SHA-256 özeti
         kesik: false,       // mandaldan düşürüldü: yayın bitene kadar ses atılır
+        kesiliyor: false,
+        dusurZaman: 0,   // yönetici kesti: dürtme gönderildi, bağlantı birazdan kapanacak
         sonSes: 0,
       };
       this.istemciler.add(c);
@@ -891,6 +926,20 @@ class CbAraci {
    *  • Mandaldan düşürülen istemcinin sesi, 1,5 sn susana kadar atılır.
    */
   yonetimIzni(c, konu, yuk) {
+    // Yönetici dürtmesi (chwi/x/<kurulum>): yalnız doğrulanmış yönetici gönderebilir; broker komutu hemen uygular.
+    if (konu.startsWith(`${ONEK}x/`)) {
+      const hedef = konu.slice(ONEK.length + 2);
+      if (!this.yonetici(c) || !/^[A-Za-z0-9_-]{8,64}$/.test(hedef)) { c.dusen += 1; return false; }
+      if (hedef === c.iid) { return false; }
+      const tur = yuk.toString('utf8', 0, Math.min(yuk.length, 4));
+      for (const h of Array.from(this.istemciler)) {
+        if (h.iid !== hedef || !h.baglandi || h.kapali) { continue; }
+        // Yönetici hedef olamaz: yalnız şu an korumalı adı kullanan (anahtarı olup başka adla yayın yapan değil).
+        if (h.ad && this.web.korunan.has(adIskeleti(h.ad))) { continue; }
+        if (tur === 'u') { this.dusur(h); } else if (tur === 'k') { this.kesDurt(h, 'yonetici-kesti'); }
+      }
+      return false;   // dürtme broker'da gönderildi; ayrıca iletilmez
+    }
     const s = konuSahibi(konu);
     if (!s) { return true; }
     if (s.id !== c.iid && this.yoneticiSahibi(s.id, c)) {
