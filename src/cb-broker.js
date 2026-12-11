@@ -65,6 +65,24 @@
  *     parola da kabul edilir (diğer istemciler etkilenmez). Yöneticinin istemci kimliği ve
  *     konuları başka bir bağlantıdan kullanılamaz.
  *   Web'e ulaşılamazsa son bilinen durum geçerli kalır; DVPX hiçbir şekilde etkilenmez.
+ *
+ * KANAL KİLİDİ (konuşanın üstüne basılamaz — hangi uygulama olursa olsun):
+ *   Bir kanalda (chwi/a/<kanal>/…) ses gönderen ilk istemci kanalı tutar; o konuşurken başka
+ *   istemciden gelen ses çerçeveleri abonelere İLETİLMEZ. Konuşan 600 ms susunca kanal boşalır.
+ *   Uygulama kendi içinde PTT'yi engellemese bile (ör. başka CB istemcileri) kimse üstüne basamaz.
+ *   Tek istisna: presence'ta "brk" (Break, break) bildiren istemcinin kısa bipi 2,5 sn içinde geçer
+ *   (konuşanı kesmez, kilidi almaz).
+ *
+ * ÖZEL ODA (Digi CB eki — yönetici bir kanalda yalnız davetlilerin duyduğu bir oda açar):
+ *   Oda kimliği = yöneticinin kurulum kimliği. Konular:
+ *   • chwi/oz/<oda>       denetim (broker tüketir, İLETİLMEZ). Yönetici: {"t":"ac","ch":13},
+ *                         {"t":"davet","id":"<kurulum>"}, {"t":"kapat"}. Davetli: {"t":"katil"}, {"t":"cik"}.
+ *   • chwi/oz/<kurulum>   broker → istemci bildirimi (yalnız o istemciye): {"t":"davet"|"katildi"|"kapandi", oda, ch, ad}.
+ *   • chwi/a/o<oda>/<id>  özel ses;  chwi/q/<oda>/<id> özel presence (chwi/p ile aynı biçim).
+ *   Özel ses ve presence YALNIZ oda üyelerine (yönetici + katılan davetliler) iletilir, yalnız üyeler
+ *   yayınlayabilir; normal kanaldaki hiç kimse (eski sürümler, diğer uygulamalar, joker abonelik) görmez.
+ *   Kanal kilidi ayrı anahtardır (o<oda>): normal kanal ile özel oda birbirini meşgul etmez.
+ *   Yönetici odayı kapatınca ya da ODA_KAPANIS_MS boyunca bağlı olmayınca oda kapanır, üyelere "kapandi" gider.
  * ══════════════════════════════════════════════════════════════════════════
  */
 
@@ -101,6 +119,14 @@ const VARSAYILAN_MAKS_ISTEMCI = 500;
 const SYNC_MIN_MS = 1000;
 const SYNC_TIMEOUT_MS = 6000;
 const SES_SUSMA_MS = 1500;           // mandaldan düşürme: bu kadar sessizlik yayını bitirir
+const KANAL_SUSMA_MS = 600;          // kanal kilidi: konuşan bu kadar susarsa kanal boşalır
+const BREAK_IZIN_MS = 2500;          // "Break, break" bildiriminden sonra bipin meşgul kanala geçebildiği süre
+const KILIT_LOG_MS = 5000;           // aynı istemci için "üstüne bastı" günlük satırı aralığı
+const KANAL_KILIDI_MAKS = 2000;
+const ODA_KAPANIS_MS = 30000;        // özel oda: yönetici bu kadar bağlı olmazsa oda kapanır
+const ODA_MAKS = 200;
+const ODA_UYE_MAKS = 50;
+const KIMLIK_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 const MQTT = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, SUBSCRIBE: 8, SUBACK: 9,
   UNSUBSCRIBE: 10, UNSUBACK: 11, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
@@ -266,7 +292,10 @@ function sabitEsit(a, b) {
 
 /** Benzer görünen adları tek biçime indirger (web'deki nickSkeleton ile aynı). */
 function adIskeleti(ad) {
-  const s = String(ad || '').toUpperCase().replace(/[^A-Z0-9 _\-.]/g, '').replace(/[^A-Z0-9]/g, '');
+  // Türkçe harf benzeri de sayılır (ÜLAK → ULAK): korumalı / engelli ad Türkçe harfle taklit edilemez.
+  const tr = { 'Ç': 'C', 'Ğ': 'G', 'İ': 'I', 'Ö': 'O', 'Ş': 'S', 'Ü': 'U', 'ç': 'C', 'ğ': 'G', 'ı': 'I', 'i': 'I', 'ö': 'O', 'ş': 'S', 'ü': 'U' };
+  const s = String(ad || '').replace(/[ÇĞİÖŞÜçğıiöşü]/g, (h) => tr[h]).toUpperCase()
+    .replace(/[^A-Z0-9 _\-.]/g, '').replace(/[^A-Z0-9]/g, '');
   return s.replace(/[01I582]/g, (h) => ({ 0: 'O', 1: 'L', I: 'L', 5: 'S', 8: 'B', 2: 'Z' }[h]));
 }
 
@@ -276,11 +305,21 @@ function kurulumKimligi(cid) {
   return m ? m[1] : null;
 }
 
-/** Konunun sahibi: chwi/p/<id> ya da chwi/a/<kanal>/<id> → { tur: 'p'|'a', id } */
+/** Konunun sahibi: chwi/p/<id>, chwi/q/<oda>/<id> ya da chwi/a/<kanal>/<id> → { tur: 'p'|'q'|'a', id } */
 function konuSahibi(k) {
   const p = k.split('/');
   if (p.length === 3 && p[1] === 'p') { return { tur: 'p', id: p[2] }; }
+  if (p.length === 4 && p[1] === 'q') { return { tur: 'q', id: p[3] }; }
   if (p.length === 4 && p[1] === 'a') { return { tur: 'a', id: p[3] }; }
+  return null;
+}
+
+/** Özel oda konusu mu? chwi/a/o<oda>/<id> ya da chwi/q/<oda>/<id> → oda kimliği, değilse null. */
+function ozelOda(k) {
+  const p = k.split('/');
+  if (p.length !== 4 || p[0] !== 'chwi') { return null; }
+  if (p[1] === 'q') { return p[2]; }
+  if (p[1] === 'a' && p[2].length > 1 && p[2][0] === 'o') { return p[2].slice(1); }
   return null;
 }
 
@@ -310,7 +349,11 @@ class CbAraci {
     this.tutulan = new Map();
     this.sonrakiId = 1;
     this.supurTimer = null;
-    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0 };
+    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0 };
+    /** kanal -> { c: kanalı tutan (konuşan) istemci, son: son ses çerçevesinin zamanı } */
+    this.kanalKilidi = new Map();
+    /** Özel odalar: oda (yöneticinin kurulum kimliği) -> { kanal, ad, davetli: Set, uyeler: Set, kapanis: zamanlayıcı } */
+    this.odalar = new Map();
     /** Web eşitlemesinden gelen son durum / last state from the web sync */
     this.web = {
       tamam: false,                       // en az bir kez başarıyla eşitlendi mi
@@ -346,6 +389,117 @@ class CbAraci {
   yoneticiSahibi(id, haric) {
     const c = this.kimlikler.get(`chwi-${id}`);
     return c && c !== haric && !c.kapali && this.yonetici(c) ? c : null;
+  }
+
+  /* ── Özel oda ──────────────────────────────────────────────────────── */
+
+  /** İstemci bu odanın üyesi mi (odanın yöneticisi ya da katılmış davetli)? */
+  odaUyesi(c, oda) {
+    const o = this.odalar.get(oda);
+    if (!o || !c.iid) { return false; }
+    if (c.iid === oda) { return !!this.yonetici(c); }
+    return o.uyeler.has(c.iid);
+  }
+
+  /** Broker → istemci bildirimi: yalnız o kurulumun kendi chwi/oz/<kurulum> aboneliğine gider. */
+  odaBildir(iid, j) {
+    const konu = `${ONEK}oz/${iid}`;
+    const kare = wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), Buffer.from(JSON.stringify(j), 'utf8')])));
+    for (const h of this.istemciler) {
+      if (h.iid !== iid || !h.baglandi || h.kapali) { continue; }
+      let abone = false;
+      for (const f of h.abonelikler.keys()) { if (f === konu) { abone = true; break; } }
+      if (abone) { this.gonderSoket(h, kare); }
+    }
+  }
+
+  /** Üyenin saklı özel presence'ı silinir (oda üyelerine "ayrıldı" olarak gider). */
+  odaPresenceSil(oda, iid) {
+    const konu = `${ONEK}q/${oda}/${iid}`;
+    if (this.tutulan.has(konu) || this.odalar.has(oda)) { this.yay(konu, Buffer.alloc(0), 1, true); }
+  }
+
+  /** Odayı kapatır: herkese "kapandi" gider, saklı özel presence'lar silinir. */
+  odaKapat(oda, neden) {
+    const o = this.odalar.get(oda);
+    if (!o) { return; }
+    if (o.kapanis) { clearTimeout(o.kapanis); o.kapanis = null; }
+    for (const iid of o.uyeler) { this.odaPresenceSil(oda, iid); }
+    this.odaPresenceSil(oda, oda);
+    this.odalar.delete(oda);
+    const j = { t: 'kapandi', oda, ch: o.kanal };
+    for (const iid of new Set([...o.uyeler, ...o.davetli, oda])) { this.odaBildir(iid, j); }
+    this.log.info(`CB: ozel oda kapandi ${oda} (${neden}, ${o.uyeler.size} uye)`);
+  }
+
+  /** chwi/oz/<oda> denetim yayını (yönetici ya da davetli). */
+  odaDenetim(c, oda, yuk) {
+    if (!c.iid || !KIMLIK_RE.test(oda)) { c.dusen += 1; return; }
+    let j = null;
+    try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { j = null; }
+    if (!j || typeof j !== 'object' || typeof j.t !== 'string') { return; }
+    const o = this.odalar.get(oda);
+    if (c.iid === oda) {
+      // Odanın sahibi: yalnız doğrulanmış yönetici.
+      if (!this.yonetici(c)) { c.dusen += 1; return; }
+      if (j.t === 'ac') {
+        const kanal = Number(j.ch);
+        if (!Number.isInteger(kanal) || kanal < 1 || kanal > 999) { return; }
+        if (o && o.kanal === kanal) {
+          if (o.kapanis) { clearTimeout(o.kapanis); o.kapanis = null; }
+          o.ad = c.ad || o.ad;
+        } else {
+          if (o) { this.odaKapat(oda, 'kanal-degisti'); }
+          if (this.odalar.size >= ODA_MAKS) { return; }
+          this.odalar.set(oda, { kanal, ad: c.ad || '', davetli: new Set(), uyeler: new Set(), kapanis: null });
+          this.log.info(`CB: ozel oda acildi ${oda} (kanal ${kanal})`);
+        }
+        this.odaBildir(oda, { t: 'katildi', oda, ch: kanal, ad: c.ad || '' });
+      } else if (j.t === 'davet' && o) {
+        const hedef = String(j.id || '');
+        if (!KIMLIK_RE.test(hedef) || hedef === oda || o.uyeler.has(hedef)) { return; }
+        if (o.davetli.size + o.uyeler.size >= ODA_UYE_MAKS) { return; }
+        o.davetli.add(hedef);
+        this.odaBildir(hedef, { t: 'davet', oda, ch: o.kanal, ad: c.ad || o.ad });
+        this.log.info(`CB: ozel oda daveti ${oda} -> ${hedef}`);
+      } else if (j.t === 'kapat') {
+        this.odaKapat(oda, 'yonetici-kapatti');
+      }
+      return;
+    }
+    // Davetli / üye
+    if (j.t === 'katil') {
+      if (o && (o.davetli.has(c.iid) || o.uyeler.has(c.iid))) {
+        o.davetli.delete(c.iid);
+        o.uyeler.add(c.iid);
+        this.odaBildir(c.iid, { t: 'katildi', oda, ch: o.kanal, ad: o.ad });
+        this.log.info(`CB: ozel odaya katildi ${c.kimlik} (${oda})`);
+      } else {
+        this.odaBildir(c.iid, { t: 'kapandi', oda, ch: o ? o.kanal : 0 });
+      }
+    } else if (j.t === 'cik' && o) {
+      o.davetli.delete(c.iid);
+      if (o.uyeler.has(c.iid)) {
+        this.odaPresenceSil(oda, c.iid);
+        o.uyeler.delete(c.iid);
+        this.log.info(`CB: ozel odadan cikti ${c.kimlik} (${oda})`);
+      }
+    }
+  }
+
+  /** Bağlantı kapandı: üyenin saklı özel presence'ı silinir (üyelik sürer, yeniden bağlanınca katılır);
+   *  odanın yöneticisiyse ODA_KAPANIS_MS içinde dönmezse oda kapanır. */
+  odaAyrildi(c) {
+    if (!c.iid) { return; }
+    for (const [oda, o] of this.odalar) {
+      if (o.uyeler.has(c.iid) && !this.kimlikler.has(c.kimlik)) { this.odaPresenceSil(oda, c.iid); }
+    }
+    const o = this.odalar.get(c.iid);
+    if (o && !o.kapanis && !this.kimlikler.has(c.kimlik)) {
+      this.odaPresenceSil(c.iid, c.iid);
+      o.kapanis = setTimeout(() => this.odaKapat(c.iid, 'yonetici-baglanti-yok'), ODA_KAPANIS_MS);
+      if (o.kapanis.unref) { o.kapanis.unref(); }
+    }
   }
 
   /**
@@ -535,6 +689,8 @@ class CbAraci {
         kesiliyor: false,
         dusurZaman: 0,   // yönetici kesti: dürtme gönderildi, bağlantı birazdan kapanacak
         sonSes: 0,
+        breakZaman: 0,   // son "Break, break" bildirimi (bipi meşgul kanala geçebilsin)
+        kilitLog: 0,
       };
       this.istemciler.add(c);
 
@@ -946,8 +1102,18 @@ class CbAraci {
       }
       return false;   // dürtme broker'da gönderildi; ayrıca iletilmez
     }
+    // Özel oda denetimi: broker tüketir, hiçbir zaman iletilmez.
+    if (konu.startsWith(`${ONEK}oz/`)) {
+      this.odaDenetim(c, konu.slice(ONEK.length + 3), yuk);
+      return false;
+    }
     const s = konuSahibi(konu);
     if (!s) { return true; }
+    // Özel oda: yalnız üye, yalnız kendi konusuna yayınlar.
+    const oda = ozelOda(konu);
+    if (oda !== null) {
+      if (s.id !== c.iid || !this.odaUyesi(c, oda)) { c.dusen += 1; return false; }
+    }
     if (s.id !== c.iid && this.yoneticiSahibi(s.id, c)) {
       c.dusen += 1;
       return false;
@@ -955,7 +1121,7 @@ class CbAraci {
     // İstemci kimliği "chwi-<id>" biçiminde değilse (diğer CB uygulamaları) kurulum kimliği
     // ilk presence konusundan öğrenilir (listeleme, kesme ve engel için).
     if (!c.iid && s.tur === 'p' && /^[A-Za-z0-9_-]{8,64}$/.test(s.id)) { c.iid = s.id; }
-    if (s.tur === 'p') {
+    if (s.tur === 'p' || s.tur === 'q') {
       if (yuk.length === 0) { c.tx = false; return true; }
       let j = null;
       try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { j = null; }
@@ -971,6 +1137,7 @@ class CbAraci {
           c.ad = ad;
           c.kanal = Number.isFinite(Number(j.ch)) ? Number(j.ch) : c.kanal;
           c.tx = j.tx === true;
+          if (typeof j.brk === 'number' && j.tx !== true) { c.breakZaman = Date.now(); }
         }
       }
       return true;
@@ -985,6 +1152,30 @@ class CbAraci {
         c.dusen += 1;
         return false;
       }
+    }
+    // Kanal kilidi: başka biri konuşurken (alıcılar RX'teyken) bu istemcinin sesi iletilmez.
+    const kanal = konu.split('/')[2];
+    const k = this.kanalKilidi.get(kanal);
+    if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
+      if (simdi - c.breakZaman > BREAK_IZIN_MS) {
+        c.dusen += 1;
+        this.sayac.kilitDusen += 1;
+        if (simdi - c.kilitLog > KILIT_LOG_MS) {
+          c.kilitLog = simdi;
+          this.log.info(`CB: kanal mesgul, ses iletilmedi ${c.kimlik} (kanal ${kanal}, konusan ${k.c.kimlik})`);
+        }
+        return false;
+      }
+      // Break bipi: geçer, kilidi almaz.
+    } else if (k && k.c === c) {
+      k.son = simdi;
+    } else {
+      if (!k && this.kanalKilidi.size >= KANAL_KILIDI_MAKS) {
+        for (const [ad, e] of this.kanalKilidi) {
+          if (e.c.kapali || simdi - e.son > KANAL_SUSMA_MS) { this.kanalKilidi.delete(ad); }
+        }
+      }
+      if (k || this.kanalKilidi.size < KANAL_KILIDI_MAKS) { this.kanalKilidi.set(kanal, { c, son: simdi }); }
     }
     c.sonSes = simdi;
     return true;
@@ -1014,9 +1205,11 @@ class CbAraci {
     const paket = mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), yuk]));
     if (paket.length > MAX_MQTT_PAKET + 8) { return; }
     const kare = wsKare(0x2, paket);
+    const oda = ozelOda(konu);
 
     for (const alici of this.istemciler) {
       if (!alici.baglandi || alici.kapali) { continue; }
+      if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
       let enYuksek = -1;
       for (const [f, verilen] of alici.abonelikler) {
         if (verilen > enYuksek && eslesir(f, konu)) { enYuksek = verilen; }
@@ -1081,6 +1274,8 @@ class CbAraci {
     for (const [konu, kayit] of this.tutulan) {
       if (c.kapali) { return; }
       if (!eslesir(filtre, konu)) { continue; }
+      const oda = ozelOda(konu);
+      if (oda !== null && !this.odaUyesi(c, oda)) { continue; }
       const paket = mqttPaket(0x31, Buffer.concat([mqttDizgi(konu), kayit.yuk]));
       this.gonderSoket(c, wsKare(0x2, paket));
     }
@@ -1135,6 +1330,7 @@ class CbAraci {
     if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
     this.istemciler.delete(c);
     if (c.kimlik && this.kimlikler.get(c.kimlik) === c) { this.kimlikler.delete(c.kimlik); }
+    this.odaAyrildi(c);
 
     if (vasiyetYayinla && c.vasiyet) {
       const v = c.vasiyet;

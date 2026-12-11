@@ -1,0 +1,763 @@
+'use strict';
+
+/**
+ * CB aracısı sınaması / CB broker self-test (node tools/cb-broker-test.js)
+ *
+ * Yalnızca yerel ağ (127.0.0.1), yalnızca Node'un yerleşik modülleri. Harici
+ * sunucuya bağlanmaz. Sertifika OpenSSL ile (yoksa) CB_TEST_DIR içine üretilir
+ * (varsayılan: işletim sistemi geçici dizini). Hepsi geçerse çıkış kodu 0.
+ *
+ * Kapsam:
+ *   • DVPX geçişi (tek parça ve iki parça), TLS yok ise TLS'i kesme
+ *   • WebSocket el sıkışı reddi (anahtar yok), kötü parola / kullanıcı
+ *   • Kalıcı presence + geç abone, QoS0 ses (+ joker), QoS1 PUBACK
+ *   • Vasiyet (abrupt kopma), temiz DISCONNECT'te vasiyet yok, keepalive aşımı
+ *   • Aynı kimlik düşürme, tutulan mesajın boş yükle silinmesi, PINGREQ
+ *   • chwi/ dışı konu yok sayılır, istemci başına yayın hız sınırı
+ *   • wss (TLS) uçtan uca; listen.tls yedeği; cb.enabled=false
+ */
+
+const net = require('net');
+const tls = require('tls');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+
+const { cbBaslat } = require('../src/cb-broker');
+
+/* ── Küçük MQTT / WebSocket istemcisi (yalnızca test) ─────────────────────── */
+
+function u16(n) { const b = Buffer.alloc(2); b.writeUInt16BE(n, 0); return b; }
+function dizgi(s) { const b = Buffer.from(s, 'utf8'); return Buffer.concat([u16(b.length), b]); }
+function kalan(n) {
+  const out = [];
+  let x = n;
+  do { let d = x % 128; x = Math.floor(x / 128); if (x > 0) { d |= 0x80; } out.push(d); } while (x > 0);
+  return Buffer.from(out);
+}
+function paket(baslik, govde) { return Buffer.concat([Buffer.from([baslik]), kalan(govde.length), govde]); }
+
+function connectPaketi(o) {
+  let bayrak = 0;
+  if (o.temiz !== false) { bayrak |= 0x02; }
+  if (o.kullanici !== undefined) { bayrak |= 0x80; }
+  if (o.parola !== undefined) { bayrak |= 0x40; }
+  if (o.vasiyet) { bayrak |= 0x04 | (o.vasiyet.qos << 3) | (o.vasiyet.tut ? 0x20 : 0); }
+  let g = Buffer.concat([dizgi('MQTT'), Buffer.from([4, bayrak]), u16(o.surev || 0), dizgi(o.kimlik)]);
+  if (o.vasiyet) {
+    g = Buffer.concat([g, dizgi(o.vasiyet.konu), u16(o.vasiyet.yuk.length), o.vasiyet.yuk]);
+  }
+  if (o.kullanici !== undefined) { g = Buffer.concat([g, dizgi(o.kullanici)]); }
+  if (o.parola !== undefined) { g = Buffer.concat([g, dizgi(o.parola)]); }
+  return paket(0x10, g);
+}
+
+function yayinPaketi(konu, yuk, qos, tut, pid) {
+  const bayrak = 0x30 | (qos << 1) | (tut ? 1 : 0);
+  const parcalar = [dizgi(konu)];
+  if (qos > 0) { parcalar.push(u16(pid)); }
+  parcalar.push(Buffer.from(yuk));
+  return paket(bayrak, Buffer.concat(parcalar));
+}
+
+function abonePaketi(pid, filtreler) {
+  const parcalar = [u16(pid)];
+  for (const [f, q] of filtreler) { parcalar.push(dizgi(f), Buffer.from([q])); }
+  return paket(0x82, Buffer.concat(parcalar));
+}
+
+function aboneBitirPaketi(pid, filtreler) {
+  const parcalar = [u16(pid)];
+  for (const f of filtreler) { parcalar.push(dizgi(f)); }
+  return paket(0xa2, Buffer.concat(parcalar));
+}
+
+class Istemci {
+  constructor(soket) {
+    this.soket = soket;
+    this.kuyruk = [];
+    this.bekleyen = [];
+    this.wsTampon = Buffer.alloc(0);
+    this.mq = Buffer.alloc(0);
+    this.el = Buffer.alloc(0);
+    this.wsTamam = false;
+    this.kapandi = false;
+    soket.on('data', (d) => this.veri(d));
+    soket.on('error', () => {});
+    soket.on('close', () => { this.kapandi = true; this.olay({ t: 'CLOSE' }); });
+  }
+
+  olay(e) {
+    const i = this.bekleyen.findIndex((w) => w.p(e));
+    if (i >= 0) {
+      const w = this.bekleyen.splice(i, 1)[0];
+      clearTimeout(w.t);
+      w.r(e);
+    } else {
+      this.kuyruk.push(e);
+    }
+  }
+
+  bekle(p, ms) {
+    const i = this.kuyruk.findIndex(p);
+    if (i >= 0) { return Promise.resolve(this.kuyruk.splice(i, 1)[0]); }
+    return new Promise((res, rej) => {
+      const w = { p, r: res };
+      w.t = setTimeout(() => {
+        this.bekleyen = this.bekleyen.filter((x) => x !== w);
+        rej(new Error(`zaman asimi / timeout (${ms} ms)`));
+      }, ms || 3000);
+      this.bekleyen.push(w);
+    });
+  }
+
+  /** ms süresince eşleşen tüm olayları toplar. */
+  async topla(p, ms) {
+    const cikti = [];
+    const bitis = Date.now() + ms;
+    for (;;) {
+      const kalanMs = bitis - Date.now();
+      if (kalanMs <= 0) { break; }
+      try { cikti.push(await this.bekle(p, kalanMs)); } catch (e) { break; }
+    }
+    return cikti;
+  }
+
+  veri(d) {
+    if (!this.wsTamam) {
+      this.el = Buffer.concat([this.el, d]);
+      const son = this.el.indexOf('\r\n\r\n');
+      if (son < 0) { return; }
+      const bas = this.el.subarray(0, son).toString('latin1');
+      const artik = this.el.subarray(son + 4);
+      this.el = Buffer.alloc(0);
+      this.olay({ t: 'HTTP', bas });
+      this.wsTamam = true;
+      if (artik.length) { this.wsAl(artik); }
+      return;
+    }
+    this.wsAl(d);
+  }
+
+  wsAl(d) {
+    this.wsTampon = Buffer.concat([this.wsTampon, d]);
+    for (;;) {
+      const b = this.wsTampon;
+      if (b.length < 2) { return; }
+      const op = b[0] & 0x0f;
+      let len = b[1] & 0x7f;
+      let p = 2;
+      if (len === 126) { if (b.length < 4) { return; } len = b.readUInt16BE(2); p = 4; }
+      else if (len === 127) { if (b.length < 10) { return; } len = b.readUInt32BE(6); p = 10; }
+      if (b.length < p + len) { return; }
+      const yuk = Buffer.from(b.subarray(p, p + len));
+      this.wsTampon = b.subarray(p + len);
+      if (op === 0x2) { this.mqttAl(yuk); }
+      else if (op === 0x8) { this.olay({ t: 'WSCLOSE', kod: yuk.length >= 2 ? yuk.readUInt16BE(0) : null }); }
+    }
+  }
+
+  mqttAl(yuk) {
+    this.mq = Buffer.concat([this.mq, yuk]);
+    for (;;) {
+      const b = this.mq;
+      if (b.length < 2) { return; }
+      let p = 1;
+      let len = 0;
+      let carpan = 1;
+      let tam = false;
+      for (let k = 0; k < 4 && p < b.length; k += 1) {
+        const x = b[p]; p += 1;
+        len += (x & 0x7f) * carpan; carpan *= 128;
+        if (!(x & 0x80)) { tam = true; break; }
+      }
+      if (!tam || b.length < p + len) { return; }
+      const g = b.subarray(p, p + len);
+      this.mq = b.subarray(p + len);
+      this.mqttPaketAl(b[0] >> 4, b[0] & 0x0f, g);
+    }
+  }
+
+  mqttPaketAl(tip, bayrak, g) {
+    if (tip === 2) { return this.olay({ t: 'CONNACK', rc: g[1] }); }
+    if (tip === 4) { return this.olay({ t: 'PUBACK', pid: g.readUInt16BE(0) }); }
+    if (tip === 13) { return this.olay({ t: 'PINGRESP' }); }
+    if (tip === 9) {
+      const pid = g.readUInt16BE(0);
+      return this.olay({ t: 'SUBACK', pid, kodlar: Array.from(g.subarray(2)) });
+    }
+    if (tip === 11) { return this.olay({ t: 'UNSUBACK', pid: g.readUInt16BE(0) }); }
+    if (tip === 3) {
+      const qos = (bayrak >> 1) & 3;
+      const n = g.readUInt16BE(0);
+      const konu = g.toString('utf8', 2, 2 + n);
+      let p = 2 + n;
+      let pid = 0;
+      if (qos > 0) { pid = g.readUInt16BE(p); p += 2; }
+      return this.olay({ t: 'PUBLISH', konu, yuk: g.subarray(p).toString('utf8'), qos, tut: !!(bayrak & 1), pid });
+    }
+    throw new Error(`beklenmeyen MQTT tipi ${tip}`);
+  }
+
+  /** İstemci çerçevesi: maskeli (RFC 6455 §5.3). */
+  gonderWs(op, yuk) {
+    const n = yuk.length;
+    let bas;
+    if (n < 126) { bas = Buffer.from([0x80 | op, 0x80 | n]); }
+    else { bas = Buffer.alloc(4); bas[0] = 0x80 | op; bas[1] = 0x80 | 126; bas.writeUInt16BE(n, 2); }
+    const maske = crypto.randomBytes(4);
+    const maskeli = Buffer.alloc(n);
+    for (let i = 0; i < n; i += 1) { maskeli[i] = yuk[i] ^ maske[i & 3]; }
+    this.soket.write(Buffer.concat([bas, maske, maskeli]));
+  }
+
+  mqtt(pk) { this.gonderWs(0x2, pk); }
+
+  kapat() { try { this.soket.destroy(); } catch (e) { /* yok */ } }
+}
+
+/** El sıkışma: 101 + Sec-WebSocket-Accept doğrulaması. */
+async function wsBaglan(port, opts = {}) {
+  const soket = opts.tls
+    ? tls.connect({ host: '127.0.0.1', port, rejectUnauthorized: false })
+    : net.connect({ host: '127.0.0.1', port });
+  const c = new Istemci(soket);
+  await new Promise((res, rej) => {
+    soket.once(opts.tls ? 'secureConnect' : 'connect', res);
+    soket.once('error', rej);
+  });
+  const anahtar = crypto.randomBytes(16).toString('base64');
+  soket.write(`GET /mqtt HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+    + `Sec-WebSocket-Key: ${anahtar}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n`);
+  const h = await c.bekle((e) => e.t === 'HTTP', 3000);
+  const beklenen = crypto.createHash('sha1')
+    .update(anahtar + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  if (!h.bas.startsWith('HTTP/1.1 101')) { throw new Error(`101 bekleniyordu: ${h.bas.split('\r\n')[0]}`); }
+  if (!h.bas.includes(`Sec-WebSocket-Accept: ${beklenen}`)) { throw new Error('Accept anahtari yanlis'); }
+  if (!/Sec-WebSocket-Protocol: mqtt/.test(h.bas)) { throw new Error('mqtt alt protokolu yankilanmadi'); }
+  return c;
+}
+
+/** MQTT CONNECT; CONNACK'in rc değerini döndürür. */
+async function mqttBaglan(c, o) {
+  c.mqtt(connectPaketi(o));
+  const ack = await c.bekle((e) => e.t === 'CONNACK', 3000);
+  return ack.rc;
+}
+
+/* ── Sunucu kurulumu ──────────────────────────────────────────────────────── */
+
+const kayitlar = [];
+const kaynaklar = [];
+
+function gunlukYap(ad) {
+  const kayit = { warn: [], info: [], error: [], debug: [] };
+  kayitlar.push({ ad, kayit });
+  return {
+    info: (m) => kayit.info.push(String(m)),
+    warn: (m) => kayit.warn.push(String(m)),
+    error: (m) => kayit.error.push(String(m)),
+    debug: (m) => kayit.debug.push(String(m)),
+    kayit,
+  };
+}
+
+/**
+ * Sahte DVPX sunucusu + cbBaslat. DVPX işleyicisi, cbBaslat'tan ÖNCE takılır
+ * (gerçek reflektördeki sıra gibi).
+ */
+async function sunucuKur(cfg, ad) {
+  const srv = net.createServer();
+  srv.on('connection', (s) => {
+    let acc = '';
+    s.setEncoding('utf8');
+    s.on('data', (d) => {
+      acc += d;
+      let i = acc.indexOf('\n');
+      while (i >= 0) {
+        const satir = acc.slice(0, i);
+        acc = acc.slice(i + 1);
+        if (satir === 'DVPX 1') { s.write('DVPX 1 OK test\n'); }
+        i = acc.indexOf('\n');
+      }
+    });
+    s.on('error', () => {});
+  });
+  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
+  const log = gunlukYap(ad);
+  const tcp = { ad: 'sahte-tcp', sunucu: srv };
+  const araci = cbBaslat({ tcp, cfg, log });
+  kaynaklar.push(srv);
+  return { srv, port: srv.address().port, log, araci };
+}
+
+/* ── Sınama çerçevesi ─────────────────────────────────────────────────────── */
+
+const sonuc = [];
+const acik = [];
+
+async function sina(ad, fn) {
+  try {
+    await fn();
+    sonuc.push({ ad, ok: true });
+  } catch (err) {
+    sonuc.push({ ad, ok: false, mesaj: err.message });
+  }
+}
+
+function esit(a, b, mesaj) {
+  if (a !== b) { throw new Error(`${mesaj}: beklenen ${JSON.stringify(b)}, gelen ${JSON.stringify(a)}`); }
+}
+
+async function istemci(port, opts) {
+  const c = await wsBaglan(port, opts);
+  acik.push(c);
+  return c;
+}
+
+function dvpxSatir(port, parcalar, gecikme) {
+  return new Promise((res, rej) => {
+    const s = net.connect({ host: '127.0.0.1', port });
+    let veri = '';
+    const t = setTimeout(() => { s.destroy(); rej(new Error('DVPX yaniti gelmedi')); }, 2000);
+    s.setEncoding('utf8');
+    s.on('data', (d) => {
+      veri += d;
+      if (veri.includes('\n')) { clearTimeout(t); s.destroy(); res(veri); }
+    });
+    s.on('error', (e) => { clearTimeout(t); rej(e); });
+    (async () => {
+      for (let i = 0; i < parcalar.length; i += 1) {
+        s.write(parcalar[i]);
+        if (i < parcalar.length - 1) { await new Promise((r) => setTimeout(r, gecikme)); }
+      }
+    })();
+  });
+}
+
+/* ── Sınamalar ────────────────────────────────────────────────────────────── */
+
+async function main() {
+  const dizin = process.env.CB_TEST_DIR || path.join(os.tmpdir(), 'dvpx-cb-test');
+  fs.mkdirSync(dizin, { recursive: true });
+  const certYol = path.join(dizin, 'cb-cert.pem');
+  const keyYol = path.join(dizin, 'cb-key.pem');
+  if (!fs.existsSync(certYol) || !fs.existsSync(keyYol)) {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', keyYol,
+      '-out', certYol, '-days', '3', '-subj', '/CN=localhost'], { stdio: 'ignore' });
+  }
+
+  // A: TLS var, özel kimlik. B: TLS yok, varsayılan kimlik. C: TLS listen.tls'ten.
+  const A = await sunucuKur({ cb: { user: 'u1', password: 'p1', tls: true, tlsCert: certYol, tlsKey: keyYol } }, 'A');
+  const B = await sunucuKur({ cb: {} }, 'B');
+  const C = await sunucuKur({ cb: { tls: true }, listen: { tls: { cert: certYol, key: keyYol } } }, 'C');
+
+  await sina('sunucu bulunamazsa cbBaslat null doner ve uyarir', async () => {
+    const log = gunlukYap('bos');
+    const r = cbBaslat({ tcp: { x: 1 }, cfg: {}, log });
+    esit(r, null, 'donus');
+    if (log.kayit.warn.length !== 1) { throw new Error('uyari yok'); }
+  });
+
+  await sina('cb.enabled=false ise dokunmaz', async () => {
+    const srv = net.createServer();
+    const before = srv.listeners('connection').length;
+    const r = cbBaslat({ tcp: { s: srv }, cfg: { cb: { enabled: false } }, log: gunlukYap('kapali') });
+    esit(r, null, 'donus');
+    esit(srv.listeners('connection').length, before, 'dinleyici sayisi');
+  });
+
+  await sina('DVPX tek parca gecer (ayni port)', async () => {
+    const yanit = await dvpxSatir(A.port, ['DVPX 1\n'], 0);
+    esit(yanit, 'DVPX 1 OK test\n', 'yanit');
+  });
+
+  await sina('DVPX iki parcada gelen satir gecer', async () => {
+    const yanit = await dvpxSatir(A.port, ['DV', 'PX 1\n'], 80);
+    esit(yanit, 'DVPX 1 OK test\n', 'yanit');
+  });
+
+  await sina('DVPX (TLS yapilandirili sunucuda) gecer', async () => {
+    const yanit = await dvpxSatir(B.port, ['DVPX 1\n'], 0);
+    esit(yanit, 'DVPX 1 OK test\n', 'yanit');
+  });
+
+  await sina('ws: anahtar yoksa 400 ve kapanir', async () => {
+    const s = net.connect({ host: '127.0.0.1', port: A.port });
+    const veri = await new Promise((res, rej) => {
+      let t = '';
+      s.setEncoding('utf8');
+      s.on('data', (d) => { t += d; });
+      s.on('close', () => res(t));
+      s.on('error', rej);
+      s.write('GET /mqtt HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+        + 'Sec-WebSocket-Version: 13\r\n\r\n');
+      setTimeout(() => { s.destroy(); rej(new Error('kapanmadi')); }, 3000);
+    });
+    if (!veri.startsWith('HTTP/1.1 400')) { throw new Error(`400 bekleniyordu: ${veri.slice(0, 40)}`); }
+  });
+
+  await sina('CONNECT kotu parola -> rc 4 ve kapanir', async () => {
+    const c = await istemci(A.port);
+    const rc = await mqttBaglan(c, { kimlik: 'kotu-1', kullanici: 'u1', parola: 'yanlis' });
+    esit(rc, 4, 'connack rc');
+    await c.bekle((e) => e.t === 'CLOSE' || e.t === 'WSCLOSE', 3000);
+  });
+
+  await sina('CONNECT kullanici yok -> rc 5', async () => {
+    const c = await istemci(A.port);
+    esit(await mqttBaglan(c, { kimlik: 'kotu-2' }), 5, 'connack rc');
+  });
+
+  await sina('CONNECT bos clientId -> rc 2', async () => {
+    const c = await istemci(A.port);
+    esit(await mqttBaglan(c, { kimlik: '', kullanici: 'u1', parola: 'p1' }), 2, 'connack rc');
+  });
+
+  await sina('varsayilan kimlik (B) calisir, PINGREQ -> PINGRESP', async () => {
+    const c = await istemci(B.port);
+    esit(await mqttBaglan(c, { kimlik: 'pg-1', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'connack rc');
+    c.mqtt(Buffer.from([0xc0, 0x00]));
+    await c.bekle((e) => e.t === 'PINGRESP', 2000);
+    c.mqtt(Buffer.from([0xe0, 0x00]));
+  });
+
+  await sina('kalici presence + geç abone + QoS1 PUBACK', async () => {
+    const yayinci = await istemci(A.port);
+    esit(await mqttBaglan(yayinci, { kimlik: 'pres-a', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    yayinci.mqtt(yayinPaketi('chwi/p/pres-a', '{"ch":21,"name":"Ali","tx":false}', 1, true, 7));
+    const onay = await yayinci.bekle((e) => e.t === 'PUBACK', 2000);
+    esit(onay.pid, 7, 'PUBACK pid');
+
+    const gec = await istemci(A.port);
+    esit(await mqttBaglan(gec, { kimlik: 'pres-b', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    gec.mqtt(abonePaketi(2, [['chwi/p/+', 1]]));
+    const sub = await gec.bekle((e) => e.t === 'SUBACK', 2000);
+    esit(sub.kodlar[0], 1, 'verilen QoS');
+    const tutulan = await gec.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/p/pres-a', 2000);
+    esit(tutulan.tut, true, 'retain bayragi');
+    if (!tutulan.yuk.includes('Ali')) { throw new Error('tutulan yuk yanlis'); }
+  });
+
+  await sina('QoS0 ses: joker chwi/a/21/+ alir, chwi/a/22 almaz', async () => {
+    const dinleyen = await istemci(A.port);
+    esit(await mqttBaglan(dinleyen, { kimlik: 'ses-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    dinleyen.mqtt(abonePaketi(3, [['chwi/a/21/+', 0]]));
+    await dinleyen.bekle((e) => e.t === 'SUBACK', 2000);
+
+    const gonderen = await istemci(A.port);
+    esit(await mqttBaglan(gonderen, { kimlik: 'ses-g', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    gonderen.mqtt(yayinPaketi('chwi/a/22/ses-g', 'yanlis-kanal', 0, false, 0));
+    gonderen.mqtt(yayinPaketi('chwi/a/21/ses-g', 'dogru-kanal', 0, false, 0));
+    const al = await dinleyen.bekle((e) => e.t === 'PUBLISH', 2000);
+    esit(al.konu, 'chwi/a/21/ses-g', 'konu');
+    esit(al.yuk, 'dogru-kanal', 'yuk');
+    esit(al.qos, 0, 'QoS');
+  });
+
+  await sina('ozel oda: yalniz davetli duyar, normal kanal ile birbirini etkilemez, yonetici cikinca kapanir', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const anahtar = 'ab'.repeat(32);
+    A.araci.web.yoneticiler.set(crypto.createHash('sha256').update(anahtar).digest('hex'), { nick: 'ULAK', id: 'ozadmin01' });
+    const baglan = async (kimlik, parola) => {
+      const c = await istemci(A.port);
+      esit(await mqttBaglan(c, { kimlik, kullanici: 'u1', parola: parola || 'p1' }), 0, `rc ${kimlik}`);
+      return c;
+    };
+    const adm = await baglan('chwi-ozadmin01', `p1|${anahtar}`);
+    const uye = await baglan('chwi-ozuye0001');
+    const yabanci = await baglan('chwi-ozyabanci1');
+    const normal = await baglan('chwi-oznormal01');
+    // Bildirim aboneliği + özel / normal ses + presence
+    adm.mqtt(abonePaketi(1, [['chwi/oz/ozadmin01', 0], ['chwi/a/oozadmin01/+', 0], ['chwi/q/ozadmin01/+', 1]]));
+    await adm.bekle((e) => e.t === 'SUBACK', 2000);
+    uye.mqtt(abonePaketi(1, [['chwi/oz/ozuye0001', 0]]));
+    await uye.bekle((e) => e.t === 'SUBACK', 2000);
+    // Yabancı her şeye abone (joker) ve özel konulara yayın dener.
+    yabanci.mqtt(abonePaketi(1, [['chwi/#', 0], ['chwi/oz/ozyabanci1', 0]]));
+    await yabanci.bekle((e) => e.t === 'SUBACK', 2000);
+    normal.mqtt(abonePaketi(1, [['chwi/a/13/+', 0]]));
+    await normal.bekle((e) => e.t === 'SUBACK', 2000);
+    const pub = (e) => e.t === 'PUBLISH';
+
+    // Yönetici olmayan oda açamaz / davet edemez.
+    yabanci.mqtt(yayinPaketi('chwi/oz/ozyabanci1', JSON.stringify({ t: 'ac', ch: 13 }), 0, false, 0));
+    await bekleMs(60);
+    esit(A.araci.odalar.has('ozyabanci1'), false, 'yonetici olmayan oda acamaz');
+
+    // Yönetici odayı açar, üyeyi davet eder; üye katılır.
+    adm.mqtt(yayinPaketi('chwi/oz/ozadmin01', JSON.stringify({ t: 'ac', ch: 13 }), 0, false, 0));
+    const acildi = await adm.bekle((e) => pub(e) && e.konu === 'chwi/oz/ozadmin01', 2000);
+    esit(JSON.parse(acildi.yuk).t, 'katildi', 'acildi bildirimi');
+    adm.mqtt(yayinPaketi('chwi/oz/ozadmin01', JSON.stringify({ t: 'davet', id: 'ozuye0001' }), 0, false, 0));
+    const davet = JSON.parse((await uye.bekle((e) => pub(e) && e.konu === 'chwi/oz/ozuye0001', 2000)).yuk);
+    esit(`${davet.t},${davet.oda},${davet.ch}`, 'davet,ozadmin01,13', 'davet');
+    // Davetsiz katılamaz.
+    yabanci.mqtt(yayinPaketi('chwi/oz/ozadmin01', JSON.stringify({ t: 'katil' }), 0, false, 0));
+    const red = JSON.parse((await yabanci.bekle((e) => pub(e) && e.konu === 'chwi/oz/ozyabanci1', 2000)).yuk);
+    esit(red.t, 'kapandi', 'davetsiz katilamaz');
+    uye.mqtt(yayinPaketi('chwi/oz/ozadmin01', JSON.stringify({ t: 'katil' }), 0, false, 0));
+    esit(JSON.parse((await uye.bekle((e) => pub(e) && e.konu === 'chwi/oz/ozuye0001', 2000)).yuk).t, 'katildi', 'katildi');
+    uye.mqtt(abonePaketi(2, [['chwi/a/oozadmin01/+', 0], ['chwi/q/ozadmin01/+', 1]]));
+    await uye.bekle((e) => e.t === 'SUBACK', 2000);
+
+    // Özel ses yalnız üyelere; yabancının özel yayını iletilmez; normal kanal ile aynı anda konuşulur.
+    uye.mqtt(yayinPaketi('chwi/q/ozadmin01/ozuye0001', JSON.stringify({ name: 'UYE', ch: 13 }), 1, true, 7));
+    adm.mqtt(yayinPaketi('chwi/a/oozadmin01/ozadmin01', 'ozel-1', 0, false, 0));
+    normal.mqtt(yayinPaketi('chwi/a/13/oznormal01', 'normal-1', 0, false, 0));
+    yabanci.mqtt(yayinPaketi('chwi/a/oozadmin01/ozyabanci1', 'sizma', 0, false, 0));
+    await bekleMs(40);
+    uye.mqtt(yayinPaketi('chwi/a/oozadmin01/ozuye0001', 'ozel-ustune', 0, false, 0));
+    const uyeAldi = (await uye.topla(pub, 300)).map((e) => e.konu + '=' + e.yuk);
+    esit(uyeAldi.includes('chwi/a/oozadmin01/ozadmin01=ozel-1'), true, 'uye ozel sesi alir');
+    esit(uyeAldi.some((x) => x.includes('sizma') || x.includes('normal-1')), false, 'uye sizma/normal almaz');
+    const yabanciAldi = (await yabanci.topla(pub, 200)).map((e) => e.konu + '=' + e.yuk);
+    esit(yabanciAldi.some((x) => x.includes('/q/') || x.includes('/a/o')), false, 'yabanci ozeli gormez');
+    esit(yabanciAldi.includes('chwi/a/13/oznormal01=normal-1'), true, 'normal kanal calisir');
+    const admAldi = (await adm.topla(pub, 200)).map((e) => e.konu + '=' + e.yuk);
+    esit(admAldi.includes('chwi/a/oozadmin01/ozuye0001=ozel-ustune'), false, 'ozel kanal kilidi');
+    esit(admAldi.some((x) => x.startsWith('chwi/q/ozadmin01/ozuye0001=')), true, 'yonetici uye presence alir');
+    const normalAldi = (await normal.topla(pub, 100)).map((e) => e.yuk);
+    esit(normalAldi.some((x) => x.startsWith('ozel')), false, 'normal kanal ozeli duymaz');
+    // Geç abone olan yabancı saklı özel presence'ı almaz.
+    yabanci.mqtt(abonePaketi(3, [['chwi/q/+/+', 1]]));
+    await yabanci.bekle((e) => e.t === 'SUBACK', 2000);
+    esit((await yabanci.topla(pub, 200)).length, 0, 'sakli ozel presence sizmaz');
+
+    // Yönetici odayı kapatır → üyeye "kapandi"; oda silinir.
+    adm.mqtt(yayinPaketi('chwi/oz/ozadmin01', JSON.stringify({ t: 'kapat' }), 0, false, 0));
+    const kap = JSON.parse((await uye.bekle((e) => pub(e) && e.konu === 'chwi/oz/ozuye0001', 2000)).yuk);
+    esit(kap.t, 'kapandi', 'kapandi bildirimi');
+    esit(A.araci.odalar.has('ozadmin01'), false, 'oda silindi');
+    esit(A.araci.tutulan.has('chwi/q/ozadmin01/ozuye0001'), false, 'sakli ozel presence silindi');
+  });
+
+  await sina('kanal kilidi: konusanin ustune basilamaz, susunca kanal bosalir, Break bipi gecer', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const d = await istemci(A.port);
+    esit(await mqttBaglan(d, { kimlik: 'kk-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    d.mqtt(abonePaketi(3, [['chwi/a/31/+', 0], ['chwi/a/32/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const a1 = await istemci(A.port);
+    esit(await mqttBaglan(a1, { kimlik: 'chwi-kilitaaaa1', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const a2 = await istemci(A.port);
+    esit(await mqttBaglan(a2, { kimlik: 'chwi-kilitbbbb2', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+
+    // 1) a1 konuşuyor; a2 aynı kanalda üstüne basıyor → a2'nin sesi iletilmez, a1 kesilmez.
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-1', 0, false, 0));
+    await bekleMs(40);
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', 'a2-ustune', 0, false, 0));
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-2', 0, false, 0));
+    // Başka kanal etkilenmez.
+    a2.mqtt(yayinPaketi('chwi/a/32/kilitbbbb2', 'a2-baska-kanal', 0, false, 0));
+    let gelen = (await d.topla(ses, 300)).map((e) => e.yuk).sort();
+    esit(gelen.join(','), 'a1-1,a1-2,a2-baska-kanal', 'ustune basma');
+
+    // 2) Break bildirimi yapan a2'nin bipi meşgul kanala geçer; kilidi almaz.
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-3', 0, false, 0));
+    a2.mqtt(yayinPaketi('chwi/p/kilitbbbb2', JSON.stringify({ name: 'KB2', ch: 31, tx: false, brk: 1765000000000 }), 0, false, 0));
+    await bekleMs(40);
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', 'a2-break', 0, false, 0));
+    await bekleMs(40);
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-4', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk).sort();
+    esit(gelen.join(','), 'a1-3,a1-4,a2-break', 'break bipi');
+
+    // 3) Break izni bitince (2,5 sn) ve a1 hâlâ konuşurken a2 yine iletilmez; a1 susunca (600 ms) kanal a2'nin olur.
+    for (let i = 0; i < 6; i += 1) { await bekleMs(450); a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', `a1-s${i}`, 0, false, 0)); }
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', 'a2-yine-ustune', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.includes('a2-yine-ustune'), false, 'break izni bitti');
+    await bekleMs(700);
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', 'a2-sira-bende', 0, false, 0));
+    await bekleMs(40);
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-gec', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'a2-sira-bende', 'kanal devri');
+
+    // 4) Konuşan koparsa kanal hemen boşalır.
+    a2.kapat();
+    await bekleMs(80);
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', 'a1-kopunca', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'a1-kopunca', 'kopunca bosalir');
+    d.kapat(); a1.kapat();
+  });
+
+  await sina('yalnizca chwi/ konulari iletilir (# abonesi)', async () => {
+    const d = await istemci(A.port);
+    esit(await mqttBaglan(d, { kimlik: 'hash-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    d.mqtt(abonePaketi(4, [['#', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const g = await istemci(A.port);
+    await mqttBaglan(g, { kimlik: 'hash-g', kullanici: 'u1', parola: 'p1' });
+    g.mqtt(yayinPaketi('dis/konu', 'gizli', 0, false, 0));
+    g.mqtt(yayinPaketi('chwi/a/21/hash-g', 'isaretci', 0, false, 0));
+    // Önceki testlerden kalan tutulan presence da gelebilir; yalnızca işaretçiyi ara.
+    const al = await d.bekle((e) => e.t === 'PUBLISH' && e.yuk === 'isaretci', 2000);
+    esit(al.konu, 'chwi/a/21/hash-g', 'konu');
+    const dis = await d.topla((e) => e.t === 'PUBLISH' && e.konu.startsWith('dis/'), 200);
+    esit(dis.length, 0, 'chwi disi konu iletildi');
+  });
+
+  await sina('vasiyet: soket koparsa yayinlanir, tutulan presence silinir', async () => {
+    const izleyen = await istemci(A.port);
+    await mqttBaglan(izleyen, { kimlik: 'vas-iz', kullanici: 'u1', parola: 'p1' });
+    izleyen.mqtt(abonePaketi(5, [['chwi/p/+', 1]]));
+    await izleyen.bekle((e) => e.t === 'SUBACK', 2000);
+
+    const w = await istemci(A.port);
+    await mqttBaglan(w, {
+      kimlik: 'vas-w', kullanici: 'u1', parola: 'p1', surev: 60,
+      vasiyet: { konu: 'chwi/p/vas-w', yuk: Buffer.alloc(0), qos: 1, tut: true },
+    });
+    w.mqtt(yayinPaketi('chwi/p/vas-w', '{"ch":21}', 1, true, 9));
+    await w.bekle((e) => e.t === 'PUBACK', 2000);
+    await izleyen.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/p/vas-w' && e.yuk === '{"ch":21}', 2000);
+
+    w.kapat();
+    const silme = await izleyen.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/p/vas-w' && e.yuk === '', 3000);
+    // Canlı iletimde retain=0 (MQTT 3.1.1 §3.3.1.3); silme etkisi aşağıda tutulan kontrolle doğrulanır.
+    esit(silme.tut, false, 'canli iletimde retain=0');
+
+    const gec = await istemci(A.port);
+    await mqttBaglan(gec, { kimlik: 'vas-gec', kullanici: 'u1', parola: 'p1' });
+    gec.mqtt(abonePaketi(6, [['chwi/p/vas-w', 1]]));
+    await gec.bekle((e) => e.t === 'SUBACK', 2000);
+    const hayalet = await gec.topla((e) => e.t === 'PUBLISH', 400);
+    esit(hayalet.length, 0, 'silinmis tutulan yok');
+  });
+
+  await sina('temiz DISCONNECT vasiyeti yayinlamaz', async () => {
+    const izleyen = await istemci(A.port);
+    await mqttBaglan(izleyen, { kimlik: 'dc-iz', kullanici: 'u1', parola: 'p1' });
+    izleyen.mqtt(abonePaketi(7, [['chwi/a/31/+', 0]]));
+    await izleyen.bekle((e) => e.t === 'SUBACK', 2000);
+
+    const d = await istemci(A.port);
+    await mqttBaglan(d, {
+      kimlik: 'dc-d', kullanici: 'u1', parola: 'p1',
+      vasiyet: { konu: 'chwi/a/31/dc-d', yuk: Buffer.from('VASIYET'), qos: 0, tut: false },
+    });
+    d.mqtt(Buffer.from([0xe0, 0x00]));
+    d.kapat();
+
+    const g = await istemci(A.port);
+    await mqttBaglan(g, { kimlik: 'dc-g', kullanici: 'u1', parola: 'p1' });
+    g.mqtt(yayinPaketi('chwi/a/31/dc-g', 'ISARET', 0, false, 0));
+    const ilk = await izleyen.bekle((e) => e.t === 'PUBLISH', 2000);
+    esit(ilk.yuk, 'ISARET', 'vasiyet gelmemeliydi');
+  });
+
+  await sina('keepalive asimi vasiyeti yayinlar (1,5 x sure)', async () => {
+    const izleyen = await istemci(A.port);
+    await mqttBaglan(izleyen, { kimlik: 'ka-iz', kullanici: 'u1', parola: 'p1' });
+    izleyen.mqtt(abonePaketi(8, [['chwi/a/41/+', 0]]));
+    await izleyen.bekle((e) => e.t === 'SUBACK', 2000);
+
+    const k = await istemci(A.port);
+    const t0 = Date.now();
+    await mqttBaglan(k, {
+      kimlik: 'ka-k', kullanici: 'u1', parola: 'p1', surev: 1,
+      vasiyet: { konu: 'chwi/a/41/ka-k', yuk: Buffer.from('KA'), qos: 0, tut: false },
+    });
+    const v = await izleyen.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/a/41/ka-k', 6000);
+    esit(v.yuk, 'KA', 'vasiyet yuku');
+    if (Date.now() - t0 < 1400) { throw new Error('keepalive cok erken tetiklendi'); }
+  });
+
+  await sina('ayni clientId: eski dusurulur, yenisi kabul edilir', async () => {
+    const eski = await istemci(A.port);
+    esit(await mqttBaglan(eski, { kimlik: 'dup-1', kullanici: 'u1', parola: 'p1' }), 0, 'eski rc');
+    const yeni = await istemci(A.port);
+    esit(await mqttBaglan(yeni, { kimlik: 'dup-1', kullanici: 'u1', parola: 'p1' }), 0, 'yeni rc');
+    await eski.bekle((e) => e.t === 'CLOSE' || e.t === 'WSCLOSE', 2000);
+  });
+
+  await sina('tutulan mesaj bos yukla silinir (abone sonradan gelmez)', async () => {
+    const y = await istemci(A.port);
+    await mqttBaglan(y, { kimlik: 'sil-y', kullanici: 'u1', parola: 'p1' });
+    y.mqtt(yayinPaketi('chwi/p/sil-e', 'var', 1, true, 11));
+    await y.bekle((e) => e.t === 'PUBACK', 2000);
+    y.mqtt(yayinPaketi('chwi/p/sil-e', '', 1, true, 12));
+    await y.bekle((e) => e.t === 'PUBACK', 2000);
+
+    const g = await istemci(A.port);
+    await mqttBaglan(g, { kimlik: 'sil-g', kullanici: 'u1', parola: 'p1' });
+    g.mqtt(abonePaketi(13, [['chwi/p/sil-e', 1]]));
+    await g.bekle((e) => e.t === 'SUBACK', 2000);
+    const var_ = await g.topla((e) => e.t === 'PUBLISH', 300);
+    esit(var_.length, 0, 'silinen tutulan geldi');
+  });
+
+  await sina('yayin hiz siniri: saniyede 120 (fazlasi dusurulur)', async () => {
+    const s = await istemci(A.port);
+    await mqttBaglan(s, { kimlik: 'hiz-s', kullanici: 'u1', parola: 'p1' });
+    s.mqtt(abonePaketi(14, [['chwi/a/50/+', 0]]));
+    await s.bekle((e) => e.t === 'SUBACK', 2000);
+
+    const p = await istemci(A.port);
+    await mqttBaglan(p, { kimlik: 'hiz-p', kullanici: 'u1', parola: 'p1' });
+    for (let i = 0; i < 150; i += 1) { p.mqtt(yayinPaketi('chwi/a/50/hiz-p', `#${i}`, 0, false, 0)); }
+    const alinan = await s.topla((e) => e.t === 'PUBLISH', 1200);
+    if (alinan.length < 100 || alinan.length > 120) {
+      throw new Error(`beklenen 100-120, gelen ${alinan.length}`);
+    }
+  });
+
+  await sina('wss (TLS): plain WS ile ayni sekilde calisir, uctan uca', async () => {
+    const p = await istemci(A.port, { tls: true });
+    esit(await mqttBaglan(p, { kimlik: 'tls-p', kullanici: 'u1', parola: 'p1' }), 0, 'TLS rc');
+    p.mqtt(yayinPaketi('chwi/p/tls-p', '{"ch":1}', 1, true, 21));
+    await p.bekle((e) => e.t === 'PUBACK', 2000);
+  });
+
+  await sina('cb.tls=true + listen.tls yedegi ile TLS acilir', async () => {
+    const p = await istemci(C.port, { tls: true });
+    esit(await mqttBaglan(p, { kimlik: 'lt-p', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'rc');
+  });
+
+  await sina('TLS sertifikasi yoksa TLS baglantisi kesilir, DVPX calisir', async () => {
+    await new Promise((res, rej) => {
+      const s = tls.connect({ host: '127.0.0.1', port: B.port, rejectUnauthorized: false });
+      const t = setTimeout(() => rej(new Error('baglanti kesilmedi')), 3000);
+      s.on('error', () => { clearTimeout(t); res(); });
+      s.on('close', () => { clearTimeout(t); res(); });
+      s.on('secureConnect', () => { clearTimeout(t); rej(new Error('TLS kabul edildi')); });
+    });
+    const yanit = await dvpxSatir(B.port, ['DVPX 1\n'], 0);
+    esit(yanit, 'DVPX 1 OK test\n', 'DVPX yaniti');
+  });
+
+  // Temizlik
+  for (const c of acik) { c.kapat(); }
+  for (const srv of kaynaklar) { srv.close(); }
+  for (const a of [A, B, C]) {
+    if (a.araci) { /* zamanlayıcılar unref'li */ }
+  }
+
+  let basarisiz = 0;
+  for (const s of sonuc) {
+    if (s.ok) {
+      process.stdout.write(`PASS  ${s.ad}\n`);
+    } else {
+      basarisiz += 1;
+      process.stdout.write(`FAIL  ${s.ad}\n      ${s.mesaj}\n`);
+    }
+  }
+  process.stdout.write(`\n${sonuc.length - basarisiz}/${sonuc.length} gecti / passed\n`);
+  if (process.env.CB_TEST_GUNLUK) {
+    for (const { ad, kayit } of kayitlar) {
+      process.stdout.write(`[${ad}] warn: ${kayit.warn.join(' | ')}\n`);
+    }
+  }
+  process.exit(basarisiz ? 1 : 0);
+}
+
+main().catch((err) => {
+  process.stderr.write(`cb-broker-test cokustu / crashed: ${err.stack || err.message}\n`);
+  process.exit(2);
+});
