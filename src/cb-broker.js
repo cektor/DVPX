@@ -72,6 +72,9 @@
  *   Uygulama kendi içinde PTT'yi engellemese bile (ör. başka CB istemcileri) kimse üstüne basamaz.
  *   Tek istisna: presence'ta "brk" (Break, break) bildiren istemcinin kısa bipi 2,5 sn içinde geçer
  *   (konuşanı kesmez, kilidi almaz).
+ *   Yönetici ÜSTÜNE KONUŞ: presence'ında "ovr":true bildiren DOĞRULANMIŞ yönetici meşgul kanalda
+ *   konuşursa kilidi alır; o an konuşan mandaldan düşürülür (sesi atılır, uygulamasına 'u' dürtmesi
+ *   gider). Konuşan da yöneticiyse (korumalı ad) kesilmez. Yönetici olmayanın "ovr"ı yok sayılır.
  *
  * ÖZEL ODA (Digi CB eki — yönetici bir kanalda yalnız davetlilerin duyduğu bir oda açar):
  *   Oda kimliği = yöneticinin kurulum kimliği. Konular:
@@ -689,6 +692,7 @@ class CbAraci {
         kesiliyor: false,
         dusurZaman: 0,   // yönetici kesti: dürtme gönderildi, bağlantı birazdan kapanacak
         sonSes: 0,
+        ustune: false,   // presence "ovr": yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
         breakZaman: 0,   // son "Break, break" bildirimi (bipi meşgul kanala geçebilsin)
         kilitLog: 0,
       };
@@ -1137,6 +1141,7 @@ class CbAraci {
           c.ad = ad;
           c.kanal = Number.isFinite(Number(j.ch)) ? Number(j.ch) : c.kanal;
           c.tx = j.tx === true;
+          c.ustune = j.ovr === true;   // yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
           if (typeof j.brk === 'number' && j.tx !== true) { c.breakZaman = Date.now(); }
         }
       }
@@ -1157,7 +1162,15 @@ class CbAraci {
     const kanal = konu.split('/')[2];
     const k = this.kanalKilidi.get(kanal);
     if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
-      if (simdi - c.breakZaman > BREAK_IZIN_MS) {
+      if (c.ustune && this.yonetici(c) && !this.yonetici(k.c)
+          && !(k.c.ad && this.web.korunan.has(adIskeleti(k.c.ad)))) {
+        // Yönetici "Üstüne konuş": kanal yöneticinin olur, konuşan mandaldan düşer.
+        this.log.info(`CB: yonetici ustune konustu ${c.kimlik} (kanal ${kanal}, kesilen ${k.c.kimlik})`);
+        this.dusur(k.c);
+        k.c.kesik = true;
+        k.c.sonSes = simdi;
+        this.kanalKilidi.set(kanal, { c, son: simdi });
+      } else if (simdi - c.breakZaman > BREAK_IZIN_MS) {
         c.dusen += 1;
         this.sayac.kilitDusen += 1;
         if (simdi - c.kilitLog > KILIT_LOG_MS) {

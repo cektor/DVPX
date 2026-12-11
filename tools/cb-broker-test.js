@@ -587,6 +587,68 @@ async function main() {
     d.kapat(); a1.kapat();
   });
 
+  await sina('yonetici ustune konus: ovr ile kanali alir, konusan dusurulur; yonetici olmayan ovr ise yaramaz', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const anahtar = 'cd'.repeat(32);
+    A.araci.web.yoneticiler.set(crypto.createHash('sha256').update(anahtar).digest('hex'), { nick: 'ULAK', id: 'ovradmin01' });
+    A.araci.web.korunan.add('ULAK');
+    const baglan = async (kimlik, parola) => {
+      const c = await istemci(A.port);
+      esit(await mqttBaglan(c, { kimlik, kullanici: 'u1', parola: parola || 'p1' }), 0, `rc ${kimlik}`);
+      return c;
+    };
+    const d = await baglan('ovr-dinleyen');
+    d.mqtt(abonePaketi(5, [['chwi/a/33/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const kon = await baglan('chwi-ovrkonusan1');
+    kon.mqtt(abonePaketi(6, [['chwi/x/ovrkonusan1', 0]]));
+    await kon.bekle((e) => e.t === 'SUBACK', 2000);
+    const sahte = await baglan('chwi-ovrsahte001');
+    const adm = await baglan('chwi-ovradmin01', `p1|${anahtar}`);
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+    const pres = (c, id, ad, ovr) => c.mqtt(yayinPaketi(`chwi/p/${id}`, JSON.stringify({ name: ad, ch: 33, tx: false, ovr }), 0, false, 0));
+    pres(kon, 'ovrkonusan1', 'KONUSAN', false);
+    pres(sahte, 'ovrsahte001', 'SAHTE', true);
+    pres(adm, 'ovradmin01', 'ULAK', false);
+    await bekleMs(60);
+
+    // 1) Yönetici olmayan "ovr" bildirse de üstüne basamaz.
+    kon.mqtt(yayinPaketi('chwi/a/33/ovrkonusan1', 'k-1', 0, false, 0));
+    await bekleMs(40);
+    sahte.mqtt(yayinPaketi('chwi/a/33/ovrsahte001', 's-ustune', 0, false, 0));
+    let gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'k-1', 'sahte ovr');
+
+    // 2) Yönetici ovr kapalıyken kilit ona da uygulanır.
+    kon.mqtt(yayinPaketi('chwi/a/33/ovrkonusan1', 'k-2', 0, false, 0));
+    await bekleMs(40);
+    adm.mqtt(yayinPaketi('chwi/a/33/ovradmin01', 'y-kapali', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'k-2', 'ovr kapali');
+
+    // 3) Yönetici ovr açık: kanalı alır, konuşana 'u' dürtmesi gider, konuşanın sesi atılır.
+    pres(adm, 'ovradmin01', 'ULAK', true);
+    await bekleMs(60);
+    kon.mqtt(yayinPaketi('chwi/a/33/ovrkonusan1', 'k-3', 0, false, 0));
+    await bekleMs(40);
+    adm.mqtt(yayinPaketi('chwi/a/33/ovradmin01', 'y-ustune', 0, false, 0));
+    const durt = await kon.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/x/ovrkonusan1', 2000);
+    esit(durt.yuk, 'u', 'dusurme durtmesi');
+    await bekleMs(40);
+    kon.mqtt(yayinPaketi('chwi/a/33/ovrkonusan1', 'k-kesik', 0, false, 0));
+    adm.mqtt(yayinPaketi('chwi/a/33/ovradmin01', 'y-devam', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'k-3,y-ustune,y-devam', 'yonetici ustune konustu');
+
+    // 4) Yönetici konuşurken kesilen istemci geri giremez.
+    kon.mqtt(yayinPaketi('chwi/a/33/ovrkonusan1', 'k-geri', 0, false, 0));
+    adm.mqtt(yayinPaketi('chwi/a/33/ovradmin01', 'y-son', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'y-son', 'kesilen geri giremez');
+    A.araci.web.korunan.delete('ULAK');
+    d.kapat(); kon.kapat(); sahte.kapat(); adm.kapat();
+  });
+
   await sina('yalnizca chwi/ konulari iletilir (# abonesi)', async () => {
     const d = await istemci(A.port);
     esit(await mqttBaglan(d, { kimlik: 'hash-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
