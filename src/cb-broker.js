@@ -72,6 +72,9 @@
  *   Uygulama kendi içinde PTT'yi engellemese bile (ör. başka CB istemcileri) kimse üstüne basamaz.
  *   Tek istisna: presence'ta "brk" (Break, break) bildiren istemcinin kısa bipi 2,5 sn içinde geçer
  *   (konuşanı kesmez, kilidi almaz).
+ *   SSTV resmi: presence'ında "sst":true (ve "tx":true) bildiren istemcinin SSTV kanallarındaki
+ *   (DIGI 06, 07, 24, 25, 52, 53, 76, 77) sesi kilide katılmaz: kilidi ne alır ne ona takılır. Böylece
+ *   "SSTV sinyali almak istemiyorum" diyen Digi CB kullanıcıları resim sürerken konuşabilir, resim de kesilmez.
  *   Yönetici ÜSTÜNE KONUŞ: presence'ında "ovr":true bildiren DOĞRULANMIŞ yönetici meşgul kanalda
  *   konuşursa kilidi alır; o an konuşan mandaldan düşürülür (sesi atılır, uygulamasına 'u' dürtmesi
  *   gider). Konuşan da yöneticiyse (korumalı ad) kesilmez. Yönetici olmayanın "ovr"ı yok sayılır.
@@ -124,6 +127,7 @@ const SYNC_TIMEOUT_MS = 6000;
 const SES_SUSMA_MS = 1500;           // mandaldan düşürme: bu kadar sessizlik yayını bitirir
 const KANAL_SUSMA_MS = 600;          // kanal kilidi: konuşan bu kadar susarsa kanal boşalır
 const BREAK_IZIN_MS = 2500;          // "Break, break" bildiriminden sonra bipin meşgul kanala geçebildiği süre
+const SSTV_KANALLARI = new Set(['6', '7', '24', '25', '52', '53', '76', '77']);
 const KILIT_LOG_MS = 5000;           // aynı istemci için "üstüne bastı" günlük satırı aralığı
 const KANAL_KILIDI_MAKS = 2000;
 const ODA_KAPANIS_MS = 30000;        // özel oda: yönetici bu kadar bağlı olmazsa oda kapanır
@@ -694,6 +698,7 @@ class CbAraci {
         sonSes: 0,
         ustune: false,   // presence "ovr": yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
         breakZaman: 0,   // son "Break, break" bildirimi (bipi meşgul kanala geçebilsin)
+        sstv: false,     // presence "sst": SSTV resmi gönderiyor (kanal kilidine katılmaz)
         kilitLog: 0,
       };
       this.istemciler.add(c);
@@ -1126,7 +1131,7 @@ class CbAraci {
     // ilk presence konusundan öğrenilir (listeleme, kesme ve engel için).
     if (!c.iid && s.tur === 'p' && /^[A-Za-z0-9_-]{8,64}$/.test(s.id)) { c.iid = s.id; }
     if (s.tur === 'p' || s.tur === 'q') {
-      if (yuk.length === 0) { c.tx = false; return true; }
+      if (yuk.length === 0) { c.tx = false; c.sstv = false; return true; }
       let j = null;
       try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { j = null; }
       if (j && typeof j === 'object') {
@@ -1141,6 +1146,7 @@ class CbAraci {
           c.ad = ad;
           c.kanal = Number.isFinite(Number(j.ch)) ? Number(j.ch) : c.kanal;
           c.tx = j.tx === true;
+          c.sstv = j.sst === true && j.tx === true;
           c.ustune = j.ovr === true;   // yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
           if (typeof j.brk === 'number' && j.tx !== true) { c.breakZaman = Date.now(); }
         }
@@ -1160,6 +1166,11 @@ class CbAraci {
     }
     // Kanal kilidi: başka biri konuşurken (alıcılar RX'teyken) bu istemcinin sesi iletilmez.
     const kanal = konu.split('/')[2];
+    // SSTV resmi: kilidi ne alır ne ona takılır (bkz. başlık notu).
+    if (c.sstv && SSTV_KANALLARI.has(kanal)) {
+      c.sonSes = simdi;
+      return true;
+    }
     const k = this.kanalKilidi.get(kanal);
     if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
       if (c.ustune && this.yonetici(c) && !this.yonetici(k.c)

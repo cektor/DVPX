@@ -587,6 +587,50 @@ async function main() {
     d.kapat(); a1.kapat();
   });
 
+  await sina('sstv: sst bildiren resim kilide katilmaz; konusan ve resim birbirini kesmez, yalniz SSTV kanallarinda', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const d = await istemci(A.port);
+    esit(await mqttBaglan(d, { kimlik: 'ss-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    d.mqtt(abonePaketi(3, [['chwi/a/24/+', 0], ['chwi/a/33/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const s = await istemci(A.port);
+    esit(await mqttBaglan(s, { kimlik: 'chwi-sstvaaaa1', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const k = await istemci(A.port);
+    esit(await mqttBaglan(k, { kimlik: 'chwi-sstvbbbb2', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const k2 = await istemci(A.port);
+    esit(await mqttBaglan(k2, { kimlik: 'chwi-sstvcccc3', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+
+    // 1) Resim sürerken k konuşur: ikisi de iletilir; k kanalı tutar, k2 yine k'nin üstüne basamaz.
+    s.mqtt(yayinPaketi('chwi/p/sstvaaaa1', JSON.stringify({ name: 'SS1', ch: 24, tx: true, sst: true }), 0, false, 0));
+    await bekleMs(40);
+    s.mqtt(yayinPaketi('chwi/a/24/sstvaaaa1', 's-1', 0, false, 0));
+    await bekleMs(40);
+    k.mqtt(yayinPaketi('chwi/a/24/sstvbbbb2', 'k-1', 0, false, 0));
+    await bekleMs(40);
+    s.mqtt(yayinPaketi('chwi/a/24/sstvaaaa1', 's-2', 0, false, 0));
+    k2.mqtt(yayinPaketi('chwi/a/24/sstvcccc3', 'k2-ustune', 0, false, 0));
+    let gelen = (await d.topla(ses, 300)).map((e) => e.yuk).sort();
+    esit(gelen.join(','), 'k-1,s-1,s-2', 'resim + konusma');
+
+    // 2) SSTV kanalı olmayan kanalda "sst" kilidi aşmaz.
+    k.mqtt(yayinPaketi('chwi/a/33/sstvbbbb2', 'k-33', 0, false, 0));
+    await bekleMs(40);
+    s.mqtt(yayinPaketi('chwi/a/33/sstvaaaa1', 's-33', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk).sort();
+    esit(gelen.join(','), 'k-33', 'yalniz sstv kanallari');
+
+    // 3) Resim bitti (tx:false): s artık sıradan konuşan gibi kilide takılır.
+    s.mqtt(yayinPaketi('chwi/p/sstvaaaa1', JSON.stringify({ name: 'SS1', ch: 24, tx: false }), 0, false, 0));
+    await bekleMs(40);
+    k.mqtt(yayinPaketi('chwi/a/24/sstvbbbb2', 'k-2', 0, false, 0));
+    await bekleMs(40);
+    s.mqtt(yayinPaketi('chwi/a/24/sstvaaaa1', 's-ses', 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => e.yuk).sort();
+    esit(gelen.join(','), 'k-2', 'resim bitince kilit');
+    d.kapat(); s.kapat(); k.kapat(); k2.kapat();
+  });
+
   await sina('yonetici ustune konus: ovr ile kanali alir, konusan dusurulur; yonetici olmayan ovr ise yaramaz', async () => {
     const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
     const anahtar = 'cd'.repeat(32);
