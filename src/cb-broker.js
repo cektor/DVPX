@@ -64,6 +64,10 @@
  *     Yönetici uygulaması MQTT parolasını "<cb.password>|<anahtar>" olarak gönderir; düz
  *     parola da kabul edilir (diğer istemciler etkilenmez). Yöneticinin istemci kimliği ve
  *     konuları başka bir bağlantıdan kullanılamaz.
+ *   • mod_protected/mods: MODERATÖR (Digi CB web moderatörü, uygulama içi). Adı yönetici adı gibi korunur
+ *     (yalnız kendi anahtarıyla). "chwi/x" dürtmesi yalnız izinli türde ('k': kick/block, 'u': unlatch,
+ *     'm': message) ve yalnız normal kullanıcıya (yöneticiye / başka moderatöre değil). Moderatörde
+ *     üstüne konuş ve özel oda YOKTUR. Kimliği ve konuları başka bağlantıdan kullanılamaz.
  *   Web'e ulaşılamazsa son bilinen durum geçerli kalır; DVPX hiçbir şekilde etkilenmez.
  *
  * KANAL KİLİDİ (konuşanın üstüne basılamaz — hangi uygulama olursa olsun):
@@ -367,6 +371,8 @@ class CbAraci {
       engel: { install: new Set(), nick: new Set(), ip: new Set() },
       korunan: new Set(),                 // korumalı ad iskeletleri
       yoneticiler: new Map(),             // sha256(anahtar) -> { nick, id }
+      modKorunan: new Set(),              // moderatör CB adı iskeletleri
+      modlar: new Map(),                  // sha256(anahtar) -> { nick, id, p: Set('kick'|'unlatch'|'message'|'block') }
       suruyor: false,
       hata: 0,
     };
@@ -392,10 +398,24 @@ class CbAraci {
     return y && y.id === c.iid ? y : null;
   }
 
-  /** Bu kurulum kimliğiyle bağlı, doğrulanmış yönetici istemcisi var mı (kendisi hariç)? */
+  /** İstemcinin geçerli moderatör kaydı ({nick,id,p}) ya da null. Yönetici anahtarı öncelikli. */
+  moderator(c) {
+    if (!c.yoneticiHash || this.yonetici(c)) { return null; }
+    const m = this.web.modlar.get(c.yoneticiHash);
+    return m && m.id === c.iid ? m : null;
+  }
+
+  /** Ad şu an korunan bir ad mı (yönetici ya da moderatör)? Moderatör dürtmesinde hedef olamaz. */
+  korunanAd(ad) {
+    if (!ad) { return false; }
+    const sk = adIskeleti(ad);
+    return !!sk && (this.web.korunan.has(sk) || this.web.modKorunan.has(sk));
+  }
+
+  /** Bu kurulum kimliğiyle bağlı, doğrulanmış yönetici/moderatör istemcisi var mı (kendisi hariç)? */
   yoneticiSahibi(id, haric) {
     const c = this.kimlikler.get(`chwi-${id}`);
-    return c && c !== haric && !c.kapali && this.yonetici(c) ? c : null;
+    return c && c !== haric && !c.kapali && (this.yonetici(c) || this.moderator(c)) ? c : null;
   }
 
   /* ── Özel oda ──────────────────────────────────────────────────────── */
@@ -554,6 +574,9 @@ class CbAraci {
     if (sk && this.web.korunan.has(sk)) {
       const y = this.yonetici(c);
       if (!y || adIskeleti(y.nick) !== sk) { return 'korumali-ad'; }
+    } else if (sk && this.web.modKorunan.has(sk)) {
+      const m = this.moderator(c);
+      if (!m || adIskeleti(m.nick) !== sk) { return 'korumali-ad'; }
     }
     return null;
   }
@@ -574,8 +597,9 @@ class CbAraci {
       for (const c of this.istemciler) {
         if (!c.baglandi || c.kapali) { continue; }
         const y = this.yonetici(c);
+        const m = this.moderator(c);
         liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
-          ch: c.kanal, tx: c.tx === true, admin: y ? y.nick : null, since: Math.floor(c.kurulan / 1000) });
+          ch: c.kanal, tx: c.tx === true, admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
       }
       const govde = Buffer.from(JSON.stringify({ clients: liste }), 'utf8');
       const u = new URL(w.url);
@@ -630,6 +654,14 @@ class CbAraci {
         if (y && typeof y.h === 'string' && typeof y.id === 'string') { yon.set(y.h, { nick: String(y.nick || ''), id: y.id }); }
       }
       this.web.yoneticiler = yon;
+      this.web.modKorunan = new Set(dizi(j.mod_protected));
+      const mod = new Map();
+      for (const m of Array.isArray(j.mods) ? j.mods : []) {
+        if (m && typeof m.h === 'string' && typeof m.id === 'string') {
+          mod.set(m.h, { nick: String(m.nick || ''), id: m.id, p: new Set(dizi(m.p)) });
+        }
+      }
+      this.web.modlar = mod;
       this.web.tamam = true;
 
       const kes = new Set(dizi(j.kick));
@@ -1021,7 +1053,7 @@ class CbAraci {
     // Aynı kimlik zaten bağlıysa eskisi düşürülür (vasiyeti yayınlanır).
     // Doğrulanmış yöneticinin kimliği ise yöneticinin kendi anahtarı olmadan devralınamaz.
     const eski = this.kimlikler.get(kimlik.s);
-    if (eski && eski !== c && this.yonetici(eski) && eski.yoneticiHash !== yoneticiHash) {
+    if (eski && eski !== c && (this.yonetici(eski) || this.moderator(eski)) && eski.yoneticiHash !== yoneticiHash) {
       this.log.warn(`CB: yonetici kimligi devralma denemesi reddedildi ${kimlik.s} (${c.ip})`);
       return this.connack(c, 2, true);
     }
@@ -1098,9 +1130,23 @@ class CbAraci {
     // Yönetici dürtmesi (chwi/x/<kurulum>): yalnız doğrulanmış yönetici gönderebilir; broker komutu hemen uygular.
     if (konu.startsWith(`${ONEK}x/`)) {
       const hedef = konu.slice(ONEK.length + 2);
-      if (!this.yonetici(c) || !/^[A-Za-z0-9_-]{8,64}$/.test(hedef)) { c.dusen += 1; return false; }
+      const yon = this.yonetici(c);
+      const mod = yon ? null : this.moderator(c);
+      if ((!yon && !mod) || !/^[A-Za-z0-9_-]{8,64}$/.test(hedef)) { c.dusen += 1; return false; }
       if (hedef === c.iid) { return false; }
       const tur = yuk.toString('utf8', 0, Math.min(yuk.length, 4));
+      if (mod) {
+        // Moderatör: yalnız izinli komut, yalnız normal kullanıcıya (yönetici / moderatör hedef olamaz).
+        const izinli = (tur === 'm' && mod.p.has('message')) || (tur === 'u' && mod.p.has('unlatch'))
+          || (tur === 'k' && (mod.p.has('kick') || mod.p.has('block')));
+        if (!izinli) { c.dusen += 1; return false; }
+        for (const h of Array.from(this.istemciler)) {
+          if (h.iid !== hedef || !h.baglandi || h.kapali) { continue; }
+          if (this.korunanAd(h.ad) || this.yonetici(h) || this.moderator(h)) { continue; }
+          if (tur === 'm') { this.durt(h, 'm'); } else if (tur === 'u') { this.dusur(h); } else { this.kesDurt(h, 'moderator-kesti'); }
+        }
+        return false;
+      }
       for (const h of Array.from(this.istemciler)) {
         if (h.iid !== hedef || !h.baglandi || h.kapali) { continue; }
         // 'm': kişiye özel mesaj var — yalnız dürtülür (yöneticiye de gönderilebilir).

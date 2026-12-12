@@ -693,6 +693,104 @@ async function main() {
     d.kapat(); kon.kapat(); sahte.kapat(); adm.kapat();
   });
 
+  await sina('moderator: adi korunur, yalniz izinli durtme, yalniz normal kullaniciya; ovr/ozel oda yok; yonetici moderatoru durtebilir', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const h = (x) => crypto.createHash('sha256').update(x).digest('hex');
+    const admAnahtar = 'ef'.repeat(32);
+    const modAnahtar = 'a1'.repeat(32);
+    const mod2Anahtar = 'b2'.repeat(32);
+    A.araci.web.yoneticiler.set(h(admAnahtar), { nick: 'ULAK', id: 'mdadmin001' });
+    A.araci.web.korunan.add('ULAK');
+    A.araci.web.modKorunan.add('KARTAL');
+    A.araci.web.modKorunan.add('SAHLN');   // ŞAHİN iskeleti
+    A.araci.web.modlar.set(h(modAnahtar), { nick: 'KARTAL', id: 'mdmod00001', p: new Set(['unlatch', 'message']) });
+    A.araci.web.modlar.set(h(mod2Anahtar), { nick: 'ŞAHİN', id: 'mdmod00002', p: new Set(['kick']) });
+    const baglan = async (kimlik, parola) => {
+      const c = await istemci(A.port);
+      esit(await mqttBaglan(c, { kimlik, kullanici: 'u1', parola: parola || 'p1' }), 0, `rc ${kimlik}`);
+      return c;
+    };
+    const abone = async (c, id) => { c.mqtt(abonePaketi(7, [[`chwi/x/${id}`, 0]])); await c.bekle((e) => e.t === 'SUBACK', 2000); };
+    const pres = (c, id, ad, ek) => c.mqtt(yayinPaketi(`chwi/p/${id}`, JSON.stringify(Object.assign({ name: ad, ch: 34, tx: false }, ek || {})), 0, false, 0));
+    const durtme = (c, id) => c.topla((e) => e.t === 'PUBLISH' && e.konu === `chwi/x/${id}`, 300);
+
+    const nor = await baglan('chwi-mdnormal01'); await abone(nor, 'mdnormal01');
+    const adm = await baglan('chwi-mdadmin001', `p1|${admAnahtar}`); await abone(adm, 'mdadmin001');
+    const mod = await baglan('chwi-mdmod00001', `p1|${modAnahtar}`); await abone(mod, 'mdmod00001');
+    const mod2 = await baglan('chwi-mdmod00002', `p1|${mod2Anahtar}`); await abone(mod2, 'mdmod00002');
+    pres(nor, 'mdnormal01', 'NORMAL');
+    pres(adm, 'mdadmin001', 'ULAK');
+    pres(mod, 'mdmod00001', 'KARTAL');
+    pres(mod2, 'mdmod00002', 'ŞAHİN');
+    await bekleMs(80);
+    esit(mod.kapandi || mod2.kapandi, false, 'moderator kendi adini kullanir');
+    esit(A.araci.moderator(Array.from(A.araci.istemciler).find((c) => c.iid === 'mdmod00001')).nick, 'KARTAL', 'moderator dogrulandi');
+
+    // 1) Anahtarsız (ya da başka moderatörün anahtarıyla) moderatör adı kullanılamaz; benzer ad da.
+    const sahte = await baglan('chwi-mdsahte001');
+    pres(sahte, 'mdsahte001', 'KARTA1');
+    await sahte.bekle((e) => e.t === 'CLOSE', 2000);
+    const sahte2 = await istemci(A.port);
+    esit(await mqttBaglan(sahte2, { kimlik: 'chwi-mdmod00002', kullanici: 'u1', parola: `p1|${modAnahtar}` }), 2, 'moderator kimligi devralinamaz');
+    esit(mod2.kapandi, false, 'devralma denemesi moderatoru dusurmedi');
+
+    // 2) İzinli dürtme normal kullanıcıya gider ('u', 'm'); izinsiz 'k' gitmez.
+    mod.mqtt(yayinPaketi('chwi/x/mdnormal01', 'u', 0, false, 0));
+    let g = (await durtme(nor, 'mdnormal01')).map((e) => e.yuk);
+    esit(g.join(','), 'u', 'moderator unlatch');
+    mod.mqtt(yayinPaketi('chwi/x/mdnormal01', 'm', 0, false, 0));
+    g = (await durtme(nor, 'mdnormal01')).map((e) => e.yuk);
+    esit(g.join(','), 'm', 'moderator mesaj');
+    mod.mqtt(yayinPaketi('chwi/x/mdnormal01', 'k', 0, false, 0));
+    g = (await durtme(nor, 'mdnormal01')).map((e) => e.yuk);
+    esit(g.join(','), '', 'izinsiz kick');
+    esit(nor.kapandi, false, 'izinsiz kick baglantiyi kesmedi');
+
+    // 3) Moderatör yöneticiye ve başka moderatöre dürtme gönderemez.
+    await bekleMs(1100);   // dusur tekrar penceresi
+    mod.mqtt(yayinPaketi('chwi/x/mdadmin001', 'u', 0, false, 0));
+    mod.mqtt(yayinPaketi('chwi/x/mdmod00002', 'u', 0, false, 0));
+    mod.mqtt(yayinPaketi('chwi/x/mdadmin001', 'm', 0, false, 0));
+    esit((await durtme(adm, 'mdadmin001')).length, 0, 'yoneticiye durtme yok');
+    esit((await durtme(mod2, 'mdmod00002')).length, 0, 'moderatore durtme yok');
+
+    // 4) Moderatörün "ovr"ı yok sayılır: konuşanın üstüne basamaz.
+    const d = await baglan('md-dinleyen');
+    d.mqtt(abonePaketi(8, [['chwi/a/34/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    pres(mod, 'mdmod00001', 'KARTAL', { ovr: true });
+    await bekleMs(60);
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+    nor.mqtt(yayinPaketi('chwi/a/34/mdnormal01', 'n-1', 0, false, 0));
+    await bekleMs(40);
+    mod.mqtt(yayinPaketi('chwi/a/34/mdmod00001', 'm-ustune', 0, false, 0));
+    g = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(g.join(','), 'n-1', 'moderator ovr yok');
+
+    // 5) Moderatör özel oda açamaz.
+    mod.mqtt(abonePaketi(9, [['chwi/oz/mdmod00001', 0]]));
+    await mod.bekle((e) => e.t === 'SUBACK', 2000);
+    mod.mqtt(yayinPaketi('chwi/oz/mdmod00001', JSON.stringify({ t: 'ac', ch: 34 }), 0, false, 0));
+    await bekleMs(100);
+    esit(A.araci.odalar.has('mdmod00001'), false, 'moderator ozel oda acamaz');
+
+    // 6) Yönetici moderatörü mandaldan düşürebilir; 2. moderatör (kick izni) normal kullanıcıyı kesebilir.
+    await bekleMs(1100);
+    adm.mqtt(yayinPaketi('chwi/x/mdmod00001', 'u', 0, false, 0));
+    g = (await durtme(mod, 'mdmod00001')).map((e) => e.yuk);
+    esit(g.join(','), 'u', 'yonetici moderatoru durter');
+    mod2.mqtt(yayinPaketi('chwi/x/mdnormal01', 'k', 0, false, 0));
+    g = (await durtme(nor, 'mdnormal01')).map((e) => e.yuk);
+    esit(g.join(','), 'k', 'moderator kick');
+    await nor.bekle((e) => e.t === 'CLOSE', 2000);
+
+    A.araci.web.korunan.delete('ULAK');
+    A.araci.web.modKorunan.clear();
+    A.araci.web.modlar.clear();
+    A.araci.web.yoneticiler.delete(h(admAnahtar));
+    d.kapat(); adm.kapat(); mod.kapat(); mod2.kapat();
+  });
+
   await sina('yalnizca chwi/ konulari iletilir (# abonesi)', async () => {
     const d = await istemci(A.port);
     esit(await mqttBaglan(d, { kimlik: 'hash-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
