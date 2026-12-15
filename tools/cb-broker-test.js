@@ -936,6 +936,27 @@ async function main() {
     esit(yanit, 'DVPX 1 OK test\n', 'DVPX yaniti');
   });
 
+  await sina('uzaktan takma ad: abone istemciye n:<AD> gider, teslim bildirilir, ikinci kez gonderilmez', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const c = await istemci(A.port);
+    esit(await mqttBaglan(c, { kimlik: 'chwi-rnhedef001', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    c.mqtt(abonePaketi(7, [['chwi/x/rnhedef001', 0]]));
+    await c.bekle((e) => e.t === 'SUBACK', 2000);
+    c.mqtt(yayinPaketi('chwi/p/rnhedef001', JSON.stringify({ name: 'KOTU AD', ch: 19, tx: false }), 0, false, 0));
+    await bekleMs(60);
+    const durtme = () => c.topla((e) => e.t === 'PUBLISH' && e.konu === 'chwi/x/rnhedef001', 200);
+    A.araci.web.adTeslim.length = 0;
+    A.araci.adDegistir([{ id: 'rnhedef001', nick: 'İYİ AD' }, { id: 'rnyok00001', nick: 'BAGLI DEGIL' }]);
+    esit((await durtme()).map((e) => e.yuk).join(','), 'n:İYİ AD', 'n dürtmesi');
+    esit(JSON.stringify(A.araci.web.adTeslim), JSON.stringify([{ id: 'rnhedef001', nick: 'İYİ AD' }]), 'teslim listesi (bagli olmayan beklemede)');
+    A.araci.adDegistir([{ id: 'rnhedef001', nick: 'İYİ AD' }]);
+    esit((await durtme()).length, 0, 'ikinci kez gonderilmez');
+    esit(A.araci.web.adTeslim.length, 2, 'yine de onaylanir');
+    esit(c.kapandi, false, 'istemci dusmedi');
+    A.araci.web.adTeslim.length = 0;
+    c.kapat();
+  });
+
   // Temizlik
   for (const c of acik) { c.kapat(); }
   for (const srv of kaynaklar) { srv.close(); }

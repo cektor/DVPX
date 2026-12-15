@@ -58,6 +58,9 @@
  *   Birkaç saniyede bir web'deki api/broker-sync.php'ye bağlı istemciler (kurulum
  *   kimliği, takma ad, gerçek IP, kanal, TX) bildirilir; yanıtla gelen komutlar uygulanır:
  *   • msg: kişiye özel mesaj bekleyen istemci "chwi/x/<kurulum>" ile dürtülür.
+ *   • rename: yönetici/moderatör takma adı uzaktan değiştirdi (Digi Voice CB vb.): istemciye kendi
+ *     "chwi/x/<kurulum>" konusundan "n:<YENİ AD>" gönderilir; teslim edilen sonraki eşitlemede
+ *     "rename_done" ile bildirilir (web kuyruktan siler). Uygulama adı kaydeder, presence'ı yeniler.
  *   • kick: istemci düşürülür.  • unlatch: o anki yayını kesilir (ses çerçeveleri, istemci
  *     1,5 sn susana kadar atılır).  • blocks: engelli kurulum / IP bağlanamaz, engelli ad düşer.
  *   • protected/admins: korumalı (yönetici) ad yalnız geçerli yönetici anahtarıyla kullanılır.
@@ -375,6 +378,8 @@ class CbAraci {
       modlar: new Map(),                  // sha256(anahtar) -> { nick, id, p: Set('kick'|'unlatch'|'message'|'block') }
       suruyor: false,
       hata: 0,
+      adTeslim: [],                       // teslim edilen ad değişiklikleri (sonraki eşitlemede web'e bildirilir)
+      adGonderim: new Map(),              // kurulum -> { nick, zaman }: aynı değişiklik ikinci kez gönderilmez
     };
   }
 
@@ -534,12 +539,39 @@ class CbAraci {
    * 'k' kes/engel) gönderilir; uygulama ctl.php'yi hemen sorar (yetki web bayrağındadır).
    */
   durt(c, tur) {
-    if (!c.iid || !c.baglandi || c.kapali) { return; }
+    if (!c.iid || !c.baglandi || c.kapali) { return false; }
     const konu = `${ONEK}x/${c.iid}`;
     let abone = false;
     for (const f of c.abonelikler.keys()) { if (eslesir(f, konu)) { abone = true; break; } }
-    if (!abone) { return; }
+    if (!abone) { return false; }
     this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), Buffer.from(tur, 'utf8')]))));
+    return true;
+  }
+
+  /**
+   * Uzaktan takma ad değişikliği (web "rename"): bağlı ve kendi "chwi/x/<kurulum>" konusuna abone istemciye
+   * "n:<AD>" gönderilir. Teslim edilen bir sonraki eşitlemede web'e bildirilir; aynı değişiklik tekrar gönderilmez
+   * (web onayı gecikse bile kullanıcının sonradan kendi seçtiği ad ezilmesin).
+   */
+  adDegistir(liste) {
+    const simdi = Date.now();
+    for (const [id, g] of this.web.adGonderim) { if (simdi - g.zaman > 6 * 3600 * 1000) { this.web.adGonderim.delete(id); } }
+    for (const x of Array.isArray(liste) ? liste : []) {
+      if (!x || typeof x.id !== 'string' || typeof x.nick !== 'string') { continue; }
+      const nick = x.nick.trim().slice(0, 24);
+      if (!nick || !/^[A-Za-z0-9_-]{8,64}$/.test(x.id)) { continue; }
+      const g = this.web.adGonderim.get(x.id);
+      if (g && g.nick === nick) { this.web.adTeslim.push({ id: x.id, nick }); continue; }
+      for (const c of Array.from(this.istemciler)) {
+        if (c.iid !== x.id || !c.baglandi || c.kapali) { continue; }
+        if (this.durt(c, `n:${nick}`)) {
+          this.web.adGonderim.set(x.id, { nick, zaman: simdi });
+          this.web.adTeslim.push({ id: x.id, nick });
+          this.log.info(`CB: takma ad degistirildi ${c.kimlik} (${c.ad} -> ${nick})`);
+          break;
+        }
+      }
+    }
   }
 
   /** Mandaldan düşür: istemcinin süren/sonraki 1,5 sn'lik sesi atılır, uygulamaya dürtme gider. */
@@ -601,7 +633,8 @@ class CbAraci {
         liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
           ch: c.kanal, tx: c.tx === true, admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
       }
-      const govde = Buffer.from(JSON.stringify({ clients: liste }), 'utf8');
+      const teslim = this.web.adTeslim.splice(0);
+      const govde = Buffer.from(JSON.stringify(teslim.length ? { clients: liste, rename_done: teslim } : { clients: liste }), 'utf8');
       const u = new URL(w.url);
       const istek = https.request({
         hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'POST',
@@ -664,6 +697,7 @@ class CbAraci {
       this.web.modlar = mod;
       this.web.tamam = true;
 
+      this.adDegistir(j.rename);
       const kes = new Set(dizi(j.kick));
       const dusur = new Set(dizi(j.unlatch));
       const mesaj = new Set(dizi(j.msg));
