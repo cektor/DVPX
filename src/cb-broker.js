@@ -4,7 +4,7 @@
  * DVPX Reflector — CB (Halk Bandı) MQTT aracısı / CB (citizens band) MQTT broker
  *
  * ══════════════════════════════════════════════════════════════════════════
- * NE YAPAR? CB uygulamalarının (chwifunk protokolü, bkz. CB_PROTOKOL.md) kendi
+ * NE YAPAR? CB uygulamalarının (Digi CB sunucu protokolü, bkz. CB_PROTOKOL.md) kendi
  * MQTT 3.1.1 sunucusu yerine bu reflektörün aracısını kullanabilmesi için
  * WebSocket üzerinden MQTT sunar. Yeni bir port AÇMAZ: DVPX sinyalleşme portu
  * (cfg.tcpPort, 62070) üzerinde iki protokolü ayırt eder.
@@ -34,7 +34,7 @@
  *   • İstemci başına 200 abonelik; fazlası SUBACK'te 0x80 ile reddedilir.
  *   • İstemci başına saniyede 120 PUBLISH; fazlası düşürülür (QoS1 ise yine
  *     PUBACK gönderilir ki istemci sonsuza dek yeniden denemesin).
- *   • Yazma tamponu 256 KB'ı aşan istemciye giden chwi/a/ (ses) çerçeveleri
+ *   • Yazma tamponu 256 KB'ı aşan istemciye giden digicbserver/a/ (ses) çerçeveleri
  *     atılır.
  *   • Tutulan (retained) mesajlar 15 dakika sonra kendiliğinden düşer
  *     (bayat presence). Toplam en fazla 10 000 kayıt.
@@ -48,18 +48,26 @@
  *   • QoS2 desteklenmez: QoS2 yayın gelirse bağlantı protokol hatasıyla kapatılır.
  *   • Oturumlar kalıcı değildir: cleanSession=0 istense bile session-present
  *     her zaman 0 döner, abonelikler yeniden bağlanmada yeniden kurulur.
- *   • Yalnızca "chwi/" öneki altındaki konular iletilir. Diğer konular yok
- *     sayılır; "chwi" dışındaki düz abonelikler SUBACK'te 0x80 alır.
+ *   • Digi CB etkileşimleri "digicbserver/e/<hedef>/<gönderen>" yalnız gönderenin kendi kimliğiyle
+ *     (istemci kimliği "digicbserver-<kurulum>"), en çok 512 bayt ve saniyede bir iletilir.
+ *   • Yalnızca "digicbserver/" öneki altındaki konular iletilir. Diğer konular yok
+ *     sayılır; "digicbserver" dışındaki düz abonelikler SUBACK'te 0x80 alır.
  *
- * KİMLİK: cb.user / cb.password. VARSAYILANLAR KAMUYA AÇIKTIR (dvcb /
- * dvcb-27MHz); üretimde mutlaka kendi parolanızı yazın.
+ * KİMLİK — YALNIZ Digi CB ve Digi Voice bağlanır:
+ *   kullanıcı "digicbserver", istemci kimliği "digicbserver-<kurulum>",
+ *   parola "dcbs1.<uygulama>.<HMAC-SHA256(cb.appKeys[uygulama], istemci kimliği) küçük hex>"
+ *   (uygulama: "dcb" Digi CB, "dv" Digi Voice). İmza kuruluma bağlıdır; kötüye kullanılan kurulum
+ *   web panelinden engellenir. Anahtarlar YALNIZ sunucunun config.json'ındadır (depoya girmez).
+ * GEÇİŞ: eski sürümler eski ortak parola (cb.user / cb.password, varsayılan dvcb / dvcb-27MHz) ve
+ *   eski konu önekiyle cb.legacyUntil (ISO tarih) gelene kadar bağlanır; broker iki öneki birbirine
+ *   çevirir. Tarih gelince bağlı eski sürümler düşürülür, yenileri rc 5 alır. cb.legacy=false hemen kapatır.
  *
  * YÖNETİM (Digi CB web eşitlemesi, isteğe bağlı — cb.webSync {url, token, intervalMs}):
  *   Birkaç saniyede bir web'deki api/broker-sync.php'ye bağlı istemciler (kurulum
  *   kimliği, takma ad, gerçek IP, kanal, TX) bildirilir; yanıtla gelen komutlar uygulanır:
- *   • msg: kişiye özel mesaj bekleyen istemci "chwi/x/<kurulum>" ile dürtülür.
+ *   • msg: kişiye özel mesaj bekleyen istemci "digicbserver/x/<kurulum>" ile dürtülür.
  *   • rename: yönetici/moderatör takma adı uzaktan değiştirdi (Digi Voice CB vb.): istemciye kendi
- *     "chwi/x/<kurulum>" konusundan "n:<YENİ AD>" gönderilir; teslim edilen sonraki eşitlemede
+ *     "digicbserver/x/<kurulum>" konusundan "n:<YENİ AD>" gönderilir; teslim edilen sonraki eşitlemede
  *     "rename_done" ile bildirilir (web kuyruktan siler). Uygulama adı kaydeder, presence'ı yeniler.
  *   • kick: istemci düşürülür.  • unlatch: o anki yayını kesilir (ses çerçeveleri, istemci
  *     1,5 sn susana kadar atılır).  • blocks: engelli kurulum / IP bağlanamaz, engelli ad düşer.
@@ -68,13 +76,13 @@
  *     parola da kabul edilir (diğer istemciler etkilenmez). Yöneticinin istemci kimliği ve
  *     konuları başka bir bağlantıdan kullanılamaz.
  *   • mod_protected/mods: MODERATÖR (Digi CB web moderatörü, uygulama içi). Adı yönetici adı gibi korunur
- *     (yalnız kendi anahtarıyla). "chwi/x" dürtmesi yalnız izinli türde ('k': kick/block, 'u': unlatch,
+ *     (yalnız kendi anahtarıyla). "digicbserver/x" dürtmesi yalnız izinli türde ('k': kick/block, 'u': unlatch,
  *     'm': message) ve yalnız normal kullanıcıya (yöneticiye / başka moderatöre değil). Moderatörde
  *     üstüne konuş ve özel oda YOKTUR. Kimliği ve konuları başka bağlantıdan kullanılamaz.
  *   Web'e ulaşılamazsa son bilinen durum geçerli kalır; DVPX hiçbir şekilde etkilenmez.
  *
  * KANAL KİLİDİ (konuşanın üstüne basılamaz — hangi uygulama olursa olsun):
- *   Bir kanalda (chwi/a/<kanal>/…) ses gönderen ilk istemci kanalı tutar; o konuşurken başka
+ *   Bir kanalda (digicbserver/a/<kanal>/…) ses gönderen ilk istemci kanalı tutar; o konuşurken başka
  *   istemciden gelen ses çerçeveleri abonelere İLETİLMEZ. Konuşan 600 ms susunca kanal boşalır.
  *   Uygulama kendi içinde PTT'yi engellemese bile (ör. başka CB istemcileri) kimse üstüne basamaz.
  *   Tek istisna: presence'ta "brk" (Break, break) bildiren istemcinin kısa bipi 2,5 sn içinde geçer
@@ -88,10 +96,10 @@
  *
  * ÖZEL ODA (Digi CB eki — yönetici bir kanalda yalnız davetlilerin duyduğu bir oda açar):
  *   Oda kimliği = yöneticinin kurulum kimliği. Konular:
- *   • chwi/oz/<oda>       denetim (broker tüketir, İLETİLMEZ). Yönetici: {"t":"ac","ch":13},
+ *   • digicbserver/oz/<oda>       denetim (broker tüketir, İLETİLMEZ). Yönetici: {"t":"ac","ch":13},
  *                         {"t":"davet","id":"<kurulum>"}, {"t":"kapat"}. Davetli: {"t":"katil"}, {"t":"cik"}.
- *   • chwi/oz/<kurulum>   broker → istemci bildirimi (yalnız o istemciye): {"t":"davet"|"katildi"|"kapandi", oda, ch, ad}.
- *   • chwi/a/o<oda>/<id>  özel ses;  chwi/q/<oda>/<id> özel presence (chwi/p ile aynı biçim).
+ *   • digicbserver/oz/<kurulum>   broker → istemci bildirimi (yalnız o istemciye): {"t":"davet"|"katildi"|"kapandi", oda, ch, ad}.
+ *   • digicbserver/a/o<oda>/<id>  özel ses;  digicbserver/q/<oda>/<id> özel presence (digicbserver/p ile aynı biçim).
  *   Özel ses ve presence YALNIZ oda üyelerine (yönetici + katılan davetliler) iletilir, yalnız üyeler
  *   yayınlayabilir; normal kanaldaki hiç kimse (eski sürümler, diğer uygulamalar, joker abonelik) görmez.
  *   Kanal kilidi ayrı anahtardır (o<oda>): normal kanal ile özel oda birbirini meşgul etmez.
@@ -107,7 +115,18 @@ const https = require('https');
 
 /* ── Sabitler ─────────────────────────────────────────────────────────────── */
 
-const ONEK = 'chwi/';
+const ONEK = 'digicbserver/';
+const KIMLIK_ONEK = 'digicbserver-';
+const YENI_KULLANICI = 'digicbserver';
+/*
+ * GEÇİŞ (eski sürümler): cb.legacyUntil tarihine kadar eski uygulama sürümleri eski ortak parola
+ * ve eski konu önekiyle bağlanabilir; broker iki öneki birbirine çevirir (herkes birbirini duyar).
+ * Geçiş bitince bu iki sabit ve "eski" yolları silinecek.
+ */
+const ESKI_ONEK = 'chwi/';
+const ESKI_KIMLIK_ONEK = 'chwi-';
+const UYGULAMALAR = ['dcb', 'dv'];
+const ANAHTAR_MIN = 32;
 const KES_GECIKME_MS = 400;
 const DUSUR_TEKRAR_MS = 5000; // aynı mandaldan düşürme komutunun ikinci kez uygulanmadığı süre   // kesmeden önce dürtmenin istemciye ulaşması için
 const MAX_FRAME = 64 * 1024;
@@ -171,7 +190,18 @@ function okuAyar(cfg, log) {
       ? Math.floor(Number(c.maxClients)) : VARSAYILAN_MAKS_ISTEMCI,
     tlsCtx: null,
     webSync: null,
+    appKeys: {},
+    legacy: c.legacy !== false,
+    legacyUntil: null,
   };
+  const ak = (c.appKeys && typeof c.appKeys === 'object') ? c.appKeys : {};
+  for (const u of UYGULAMALAR) {
+    if (typeof ak[u] === 'string' && ak[u].length >= ANAHTAR_MIN) { ayar.appKeys[u] = ak[u]; }
+  }
+  if (c.legacyUntil !== undefined && c.legacyUntil !== null) {
+    const t = Date.parse(String(c.legacyUntil));
+    if (Number.isFinite(t)) { ayar.legacyUntil = t; } else { log.warn(`CB: cb.legacyUntil okunamadi: ${c.legacyUntil}`); ayar.legacy = false; }
+  }
   const w = c.webSync;
   if (w && typeof w === 'object' && /^https:\/\//.test(String(w.url || '')) && String(w.token || '').length >= 32) {
     ayar.webSync = {
@@ -292,11 +322,6 @@ function konuGecerli(k) {
   return !!k && !k.includes('+') && !k.includes('#');
 }
 
-/** Kapsam dışı CB konusu mu? Yalnızca chwi/ öneki işlenir. */
-function cbKonusu(k) {
-  return k.startsWith(ONEK);
-}
-
 /** Sabit zamanlı parola karşılaştırması (SHA-256 özeti üzerinden). */
 function sabitEsit(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
@@ -313,13 +338,21 @@ function adIskeleti(ad) {
   return s.replace(/[01I582]/g, (h) => ({ 0: 'O', 1: 'L', I: 'L', 5: 'S', 8: 'B', 2: 'Z' }[h]));
 }
 
-/** "chwi-<kurulum>" istemci kimliğinden kurulum kimliği (yoksa null). */
+/** "digicbserver-<kurulum>" istemci kimliğinden kurulum kimliği (yoksa null). */
 function kurulumKimligi(cid) {
-  const m = /^chwi-([A-Za-z0-9_-]{8,64})$/.exec(String(cid || ''));
-  return m ? m[1] : null;
+  const s = String(cid || '');
+  for (const on of [KIMLIK_ONEK, ESKI_KIMLIK_ONEK]) {
+    if (s.startsWith(on) && KIMLIK_RE.test(s.slice(on.length))) { return s.slice(on.length); }
+  }
+  return null;
 }
 
-/** Konunun sahibi: chwi/p/<id>, chwi/q/<oda>/<id> ya da chwi/a/<kanal>/<id> → { tur: 'p'|'q'|'a', id } */
+/** Uygulama kimlik parolası: HMAC-SHA256(uygulama anahtarı, istemci kimliği), küçük hex. */
+function uygulamaImzasi(anahtar, cid) {
+  return crypto.createHmac('sha256', anahtar).update(String(cid), 'utf8').digest('hex');
+}
+
+/** Konunun sahibi: digicbserver/p/<id>, digicbserver/q/<oda>/<id> ya da digicbserver/a/<kanal>/<id> → { tur: 'p'|'q'|'a', id } */
 function konuSahibi(k) {
   const p = k.split('/');
   if (p.length === 3 && p[1] === 'p') { return { tur: 'p', id: p[2] }; }
@@ -328,10 +361,10 @@ function konuSahibi(k) {
   return null;
 }
 
-/** Özel oda konusu mu? chwi/a/o<oda>/<id> ya da chwi/q/<oda>/<id> → oda kimliği, değilse null. */
+/** Özel oda konusu mu? digicbserver/a/o<oda>/<id> ya da digicbserver/q/<oda>/<id> → oda kimliği, değilse null. */
 function ozelOda(k) {
   const p = k.split('/');
-  if (p.length !== 4 || p[0] !== 'chwi') { return null; }
+  if (p.length !== 4 || p[0] !== 'digicbserver') { return null; }
   if (p[1] === 'q') { return p[2]; }
   if (p[1] === 'a' && p[2].length > 1 && p[2][0] === 'o') { return p[2].slice(1); }
   return null;
@@ -417,9 +450,33 @@ class CbAraci {
     return !!sk && (this.web.korunan.has(sk) || this.web.modKorunan.has(sk));
   }
 
+  /** Geçiş: eski sürüm bağlanabilir mi (cb.legacy ve cb.legacyUntil)? */
+  eskiIzinli() {
+    const a = this.ayar;
+    return a.legacy && (a.legacyUntil === null || Date.now() < a.legacyUntil);
+  }
+
+  /** İstemcinin konusu → iç konu (eski sürüm eski öneki kullanır). Kapsam dışıysa null. */
+  iceCevir(c, k) {
+    if (c.eski) { return k.startsWith(ESKI_ONEK) ? ONEK + k.slice(ESKI_ONEK.length) : null; }
+    return k.startsWith(ONEK) ? k : null;
+  }
+
+  /** Abonelik filtresi → iç filtre (ilk seviye + / # ise aynen). Kapsam dışıysa null. */
+  iceFiltre(c, f) {
+    const ilk = f.split('/')[0];
+    if (ilk === '+' || ilk === '#') { return f; }
+    return this.iceCevir(c, f);
+  }
+
+  /** İç konu → istemcinin gördüğü konu. */
+  disaCevir(c, k) {
+    return c.eski && k.startsWith(ONEK) ? ESKI_ONEK + k.slice(ONEK.length) : k;
+  }
+
   /** Bu kurulum kimliğiyle bağlı, doğrulanmış yönetici/moderatör istemcisi var mı (kendisi hariç)? */
   yoneticiSahibi(id, haric) {
-    const c = this.kimlikler.get(`chwi-${id}`);
+    const c = this.kimlikler.get(`digicbserver-${id}`);
     return c && c !== haric && !c.kapali && (this.yonetici(c) || this.moderator(c)) ? c : null;
   }
 
@@ -433,15 +490,15 @@ class CbAraci {
     return o.uyeler.has(c.iid);
   }
 
-  /** Broker → istemci bildirimi: yalnız o kurulumun kendi chwi/oz/<kurulum> aboneliğine gider. */
+  /** Broker → istemci bildirimi: yalnız o kurulumun kendi digicbserver/oz/<kurulum> aboneliğine gider. */
   odaBildir(iid, j) {
     const konu = `${ONEK}oz/${iid}`;
-    const kare = wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), Buffer.from(JSON.stringify(j), 'utf8')])));
+    const yuk = Buffer.from(JSON.stringify(j), 'utf8');
     for (const h of this.istemciler) {
       if (h.iid !== iid || !h.baglandi || h.kapali) { continue; }
       let abone = false;
       for (const f of h.abonelikler.keys()) { if (f === konu) { abone = true; break; } }
-      if (abone) { this.gonderSoket(h, kare); }
+      if (abone) { this.gonderSoket(h, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(this.disaCevir(h, konu)), yuk])))); }
     }
   }
 
@@ -464,7 +521,7 @@ class CbAraci {
     this.log.info(`CB: ozel oda kapandi ${oda} (${neden}, ${o.uyeler.size} uye)`);
   }
 
-  /** chwi/oz/<oda> denetim yayını (yönetici ya da davetli). */
+  /** digicbserver/oz/<oda> denetim yayını (yönetici ya da davetli). */
   odaDenetim(c, oda, yuk) {
     if (!c.iid || !KIMLIK_RE.test(oda)) { c.dusen += 1; return; }
     let j = null;
@@ -535,7 +592,7 @@ class CbAraci {
   }
 
   /**
-   * Yönetici dürtmesi: istemcinin kendi "chwi/x/<kurulum>" konusuna komut harfi ('u' mandaldan düşür,
+   * Yönetici dürtmesi: istemcinin kendi "digicbserver/x/<kurulum>" konusuna komut harfi ('u' mandaldan düşür,
    * 'k' kes/engel) gönderilir; uygulama ctl.php'yi hemen sorar (yetki web bayrağındadır).
    */
   durt(c, tur) {
@@ -544,12 +601,12 @@ class CbAraci {
     let abone = false;
     for (const f of c.abonelikler.keys()) { if (eslesir(f, konu)) { abone = true; break; } }
     if (!abone) { return false; }
-    this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), Buffer.from(tur, 'utf8')]))));
+    this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(this.disaCevir(c, konu)), Buffer.from(tur, 'utf8')]))));
     return true;
   }
 
   /**
-   * Uzaktan takma ad değişikliği (web "rename"): bağlı ve kendi "chwi/x/<kurulum>" konusuna abone istemciye
+   * Uzaktan takma ad değişikliği (web "rename"): bağlı ve kendi "digicbserver/x/<kurulum>" konusuna abone istemciye
    * "n:<AD>" gönderilir. Teslim edilen bir sonraki eşitlemede web'e bildirilir; aynı değişiklik tekrar gönderilmez
    * (web onayı gecikse bile kullanıcının sonradan kendi seçtiği ad ezilmesin).
    */
@@ -631,7 +688,7 @@ class CbAraci {
         const y = this.yonetici(c);
         const m = this.moderator(c);
         liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
-          ch: c.kanal, tx: c.tx === true, admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
+          ch: c.kanal, tx: c.tx === true, app: c.app || '', admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
       }
       const teslim = this.web.adTeslim.splice(0);
       const govde = Buffer.from(JSON.stringify(teslim.length ? { clients: liste, rename_done: teslim } : { clients: liste }), 'utf8');
@@ -753,7 +810,10 @@ class CbAraci {
         dusen: 0,
         elZamanAsimi: null,
         ip: ipYaz(soket.remoteAddress),
-        iid: null,          // "chwi-<id>" istemci kimliğinden kurulum kimliği
+        iid: null,          // "digicbserver-<id>" istemci kimliğinden kurulum kimliği
+        eski: false,        // geçiş: eski sürüm (eski parola + eski konu öneki)
+        app: '',            // 'dcb' Digi CB, 'dv' Digi Voice, 'eski' eski sürüm
+        etkilesimSon: 0,    // son Digi CB etkileşimi (digicbserver/e) zamanı, ms
         ad: '',             // presence'taki takma ad
         kanal: null,
         tx: false,
@@ -1059,7 +1119,6 @@ class CbAraci {
 
     if (!kimlik.s) { return this.connack(c, 2, true); }
     if (!kullaniciVar) { return this.connack(c, 5, true); }
-    const kullaniciTamam = sabitEsit(kullanici, this.ayar.user);
     // Yönetici: "<parola>|<64 hex anahtar>" / admin clients append their token
     let duzParola = parola;
     let yoneticiHash = null;
@@ -1070,13 +1129,46 @@ class CbAraci {
         yoneticiHash = crypto.createHash('sha256').update(m[2]).digest('hex');
       }
     }
-    const parolaTamam = duzParola !== null && sabitEsit(duzParola, this.ayar.password);
-    if (!kullaniciTamam || !parolaTamam) {
-      this.log.warn(`CB: yanlis kullanici/parola (istemci #${c.id}, kimlik ${kimlik.s})`);
-      return this.connack(c, 4, true);
+    // Digi CB / Digi Voice: kullanıcı "digicbserver", parola "dcbs1.<uygulama>.<HMAC hex>",
+    // istemci kimliği "digicbserver-<kurulum>". İmza istemci kimliğine bağlıdır (başka kurulumda geçmez).
+    const yeni = /^dcbs1\.(dcb|dv)\.([a-f0-9]{64})$/.exec(duzParola === null ? '' : duzParola);
+    if (yeni) {
+      const anahtar = this.ayar.appKeys[yeni[1]];
+      const kimlikTamam = kimlik.s.startsWith(KIMLIK_ONEK) && KIMLIK_RE.test(kimlik.s.slice(KIMLIK_ONEK.length));
+      const imzaTamam = !!anahtar && sabitEsit(yeni[2], uygulamaImzasi(anahtar, kimlik.s));
+      const kullaniciTamam = sabitEsit(kullanici, YENI_KULLANICI);
+      if (!kimlikTamam || !imzaTamam || !kullaniciTamam) {
+        this.log.warn(`CB: gecersiz uygulama imzasi (istemci #${c.id}, kimlik ${kimlik.s}, ${c.ip})`);
+        return this.connack(c, 4, true);
+      }
+      c.app = yeni[1];
+      c.eski = false;
+    } else {
+      // Eski sürüm: ortak parola (geçiş süresince).
+      const kullaniciTamam = sabitEsit(kullanici, this.ayar.user);
+      const parolaTamam = duzParola !== null && sabitEsit(duzParola, this.ayar.password);
+      if (!kullaniciTamam || !parolaTamam) {
+        this.log.warn(`CB: yanlis kullanici/parola (istemci #${c.id}, kimlik ${kimlik.s}, ${c.ip})`);
+        return this.connack(c, 4, true);
+      }
+      if (!this.eskiIzinli()) {
+        this.log.info(`CB: eski surum reddedildi (gecis bitti) ${kimlik.s} (${c.ip})`);
+        return this.connack(c, 5, true);
+      }
+      // Eski sürüm yeni kimlik önekini kullanamaz (yeni sürüm kurulumlarını düşüremesin).
+      if (kimlik.s.startsWith(KIMLIK_ONEK)) { return this.connack(c, 2, true); }
+      c.app = 'eski';
+      c.eski = true;
     }
 
     c.iid = kurulumKimligi(kimlik.s);
+    // İç kimlik: eski sürümün "eski-önek-<kurulum>" kimliği de "digicbserver-<kurulum>" olarak tutulur.
+    if (c.iid) { kimlik.s = KIMLIK_ONEK + c.iid; }
+    // Vasiyet konusu iç öneke çevrilir; kapsam dışıysa vasiyet yok sayılır.
+    if (vasiyet) {
+      const vk = konuGecerli(vasiyet.konu) ? this.iceCevir(c, vasiyet.konu) : null;
+      vasiyet = vk ? { ...vasiyet, konu: vk } : null;
+    }
     c.yoneticiHash = yoneticiHash;
     // Engelli kurulum / IP bağlanamaz / blocked install or IP cannot connect
     if ((c.iid && this.web.engel.install.has(c.iid)) || (c.ip && this.web.engel.ip.has(c.ip))) {
@@ -1103,7 +1195,7 @@ class CbAraci {
     this.kimlikler.set(kimlik.s, c);
     if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
     this.connack(c, 0, false);
-    this.log.info(`CB: istemci baglandi ${kimlik.s} (aktif ${this.istemciler.size})`);
+    this.log.info(`CB: istemci baglandi ${kimlik.s} (${c.app}, ${c.ip}, aktif ${this.istemciler.size})`);
   }
 
   connack(c, rc, kapat) {
@@ -1129,7 +1221,8 @@ class CbAraci {
     }
     const yuk = govde.subarray(p);
 
-    if (konuGecerli(konu.s) && cbKonusu(konu.s) && this.yonetimIzni(c, konu.s, yuk)) {
+    const icKonu = konuGecerli(konu.s) ? this.iceCevir(c, konu.s) : null;
+    if (icKonu !== null && this.yonetimIzni(c, icKonu, yuk)) {
       const simdi = Date.now();
       if (simdi - c.yayinPencere >= 1000) {
         c.yayinPencere = simdi;
@@ -1140,10 +1233,10 @@ class CbAraci {
         c.dusen += 1;
         this.sayac.hizDusen += 1;
       } else {
-        this.yay(konu.s, yuk, qos, tut);
+        this.yay(icKonu, yuk, qos, tut);
       }
     }
-    // Geçersiz/chwi dışı konular yok sayılır; QoS1 yine de onaylanır.
+    // Geçersiz/digicbserver dışı konular yok sayılır; QoS1 yine de onaylanır.
 
     if (qos === 1) {
       const onay = Buffer.alloc(4);
@@ -1156,12 +1249,12 @@ class CbAraci {
 
   /**
    * Yönetim denetimi: false → yayın iletilmez (QoS1 yine onaylanır).
-   *  • Yöneticinin konuları (chwi/p/<id>, chwi/a/<k>/<id>) başka bağlantıdan yayınlanamaz.
+   *  • Yöneticinin konuları (digicbserver/p/<id>, digicbserver/a/<k>/<id>) başka bağlantıdan yayınlanamaz.
    *  • Presence'taki ad engelli ya da izinsiz korumalı ise istemci düşürülür.
    *  • Mandaldan düşürülen istemcinin sesi, 1,5 sn susana kadar atılır.
    */
   yonetimIzni(c, konu, yuk) {
-    // Yönetici dürtmesi (chwi/x/<kurulum>): yalnız doğrulanmış yönetici gönderebilir; broker komutu hemen uygular.
+    // Yönetici dürtmesi (digicbserver/x/<kurulum>): yalnız doğrulanmış yönetici gönderebilir; broker komutu hemen uygular.
     if (konu.startsWith(`${ONEK}x/`)) {
       const hedef = konu.slice(ONEK.length + 2);
       const yon = this.yonetici(c);
@@ -1196,6 +1289,19 @@ class CbAraci {
       this.odaDenetim(c, konu.slice(ONEK.length + 3), yuk);
       return false;
     }
+    // Digi CB etkileşimi (digicbserver/e/<hedef>/<gönderen>: selam, kanala çağrı…): yalnız kendi kurulum kimliğiyle,
+    // küçük yük, en çok saniyede bir; ses / kanal kilidi kuralları uygulanmaz.
+    if (konu.startsWith(`${ONEK}e/`)) {
+      const p = konu.split('/');
+      const simdi = Date.now();
+      if (p.length !== 4 || !c.iid || p[3] !== c.iid || p[2] === c.iid || !/^[A-Za-z0-9_-]{8,64}$/.test(p[2])
+          || yuk.length > 512 || simdi - (c.etkilesimSon || 0) < 1000) {
+        c.dusen += 1;
+        return false;
+      }
+      c.etkilesimSon = simdi;
+      return true;
+    }
     const s = konuSahibi(konu);
     if (!s) { return true; }
     // Özel oda: yalnız üye, yalnız kendi konusuna yayınlar.
@@ -1207,7 +1313,7 @@ class CbAraci {
       c.dusen += 1;
       return false;
     }
-    // İstemci kimliği "chwi-<id>" biçiminde değilse (diğer CB uygulamaları) kurulum kimliği
+    // İstemci kimliği "digicbserver-<id>" biçiminde değilse (diğer CB uygulamaları) kurulum kimliği
     // ilk presence konusundan öğrenilir (listeleme, kesme ve engel için).
     if (!c.iid && s.tur === 'p' && /^[A-Za-z0-9_-]{8,64}$/.test(s.id)) { c.iid = s.id; }
     if (s.tur === 'p' || s.tur === 'q') {
@@ -1309,6 +1415,7 @@ class CbAraci {
     const paket = mqttPaket(0x30, Buffer.concat([mqttDizgi(konu), yuk]));
     if (paket.length > MAX_MQTT_PAKET + 8) { return; }
     const kare = wsKare(0x2, paket);
+    let eskiKare = null;   // geçiş: eski sürüme eski önekli kopya (gerekince bir kez kurulur)
     const oda = ozelOda(konu);
 
     for (const alici of this.istemciler) {
@@ -1325,7 +1432,12 @@ class CbAraci {
         this.sayac.tikanmaDusen += 1;
         continue;
       }
-      this.gonderSoket(alici, kare);
+      if (alici.eski) {
+        if (!eskiKare) { eskiKare = wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(this.disaCevir(alici, konu)), yuk]))); }
+        this.gonderSoket(alici, eskiKare);
+      } else {
+        this.gonderSoket(alici, kare);
+      }
     }
   }
 
@@ -1347,20 +1459,19 @@ class CbAraci {
       p += 1;
       if (istenen === 3) { throw new Error('SUBSCRIBE QoS 3'); }
 
-      const ilkSeviye = f.s.split('/')[0];
-      const izinli = ilkSeviye === 'chwi' || ilkSeviye === '+' || ilkSeviye === '#';
-      if (!filtreGecerli(f.s) || !izinli) {
+      const icFiltre = filtreGecerli(f.s) ? this.iceFiltre(c, f.s) : null;
+      if (icFiltre === null) {
         kodlar.push(0x80);
         continue;
       }
-      if (!c.abonelikler.has(f.s) && c.abonelikler.size >= MAX_ABONELIK) {
+      if (!c.abonelikler.has(icFiltre) && c.abonelikler.size >= MAX_ABONELIK) {
         kodlar.push(0x80);
         continue;
       }
       const verilen = Math.min(istenen, 1);
-      c.abonelikler.set(f.s, verilen);
+      c.abonelikler.set(icFiltre, verilen);
       kodlar.push(verilen);
-      verilenler.push(f.s);
+      verilenler.push(icFiltre);
     }
 
     if (kodlar.length === 0) { throw new Error('SUBSCRIBE bos'); }
@@ -1380,7 +1491,7 @@ class CbAraci {
       if (!eslesir(filtre, konu)) { continue; }
       const oda = ozelOda(konu);
       if (oda !== null && !this.odaUyesi(c, oda)) { continue; }
-      const paket = mqttPaket(0x31, Buffer.concat([mqttDizgi(konu), kayit.yuk]));
+      const paket = mqttPaket(0x31, Buffer.concat([mqttDizgi(this.disaCevir(c, konu)), kayit.yuk]));
       this.gonderSoket(c, wsKare(0x2, paket));
     }
   }
@@ -1393,7 +1504,7 @@ class CbAraci {
     while (p < govde.length) {
       const f = dizgiOku(govde, p);
       p = f.p;
-      c.abonelikler.delete(f.s);
+      c.abonelikler.delete(this.iceFiltre(c, f.s) || f.s);
     }
     this.gonder(c, Buffer.from([0xb0, 0x02, pid >> 8, pid & 0xff]));
   }
@@ -1470,9 +1581,12 @@ class CbAraci {
   /** 1 sn'de bir: keepalive aşımı, bağlanmamış istemciler, süresi dolan tutulanlar. */
   supur() {
     const simdi = Date.now();
+    const eskiIzin = this.eskiIzinli();
     for (const c of Array.from(this.istemciler)) {
       if (c.kapali) { continue; }
-      if (c.baglandi && c.anahtar > 0 && simdi - c.gorulen > c.anahtar * 1500) {
+      if (c.baglandi && c.eski && !eskiIzin) {
+        this.kapat(c, 'eski-surum-gecis-bitti', true);
+      } else if (c.baglandi && c.anahtar > 0 && simdi - c.gorulen > c.anahtar * 1500) {
         this.kapat(c, 'keepalive-zaman-asimi', true);
       } else if (!c.baglandi && simdi - c.kurulan > CONNECT_MS) {
         this.kapat(c, 'connect-zaman-asimi', false);
@@ -1617,6 +1731,12 @@ function cbBaslat({ tcp, cfg, log: ham }) {
   demuxKur(srv, araci, ayar, log);
   araci.basla();
 
+  const anahtarlar = Object.keys(ayar.appKeys);
+  if (anahtarlar.length < UYGULAMALAR.length) {
+    log.warn(`CB: uygulama anahtari eksik (cb.appKeys: ${anahtarlar.join(',') || 'yok'}) — yeni surumler baglanamaz`);
+  }
+  const gecis = !ayar.legacy ? 'kapali' : (ayar.legacyUntil === null ? 'acik (sure yok)' : `acik, bitis ${new Date(ayar.legacyUntil).toISOString()}`);
+  log.info(`CB: uygulama kimligi ${anahtarlar.join(',') || 'yok'}; eski surum gecisi ${gecis}`);
   log.info(`CB aracisi hazir: ayni port (TCP), kullanici "${ayar.user}", `
     + `en fazla ${ayar.maxClients} istemci, TLS ${ayar.tlsCtx ? 'acik' : 'kapali'}`);
   return araci;

@@ -957,10 +957,142 @@ async function main() {
     c.kapat();
   });
 
+
+  /* ── Uygulama kimliği (yalnız Digi CB / Digi Voice) + eski sürüm geçişi ── */
+  const ANAHTAR_DCB = 'dcb-test-anahtari-0123456789abcdef0123456789';
+  const ANAHTAR_DV = 'dv-test-anahtari-0123456789abcdef0123456789ab';
+  const imza = (anahtar, cid) => crypto.createHmac('sha256', anahtar).update(cid).digest('hex');
+  const yeniKimlik = (app, iid, anahtar) => ({ kimlik: `digicbserver-${iid}`, kullanici: 'digicbserver',
+    parola: `dcbs1.${app}.${imza(anahtar, `digicbserver-${iid}`)}` });
+  const D = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'D');
+  const E = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV }, legacyUntil: '2020-01-01T00:00:00Z' } }, 'E');
+  const bekle = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  await sina('yeni kimlik: Digi CB ve Digi Voice imzasi kabul, uygulama etiketi tutulur', async () => {
+    const a = await istemci(D.port);
+    esit(await mqttBaglan(a, yeniKimlik('dcb', 'yenidcb0001', ANAHTAR_DCB)), 0, 'dcb rc');
+    const b = await istemci(D.port);
+    esit(await mqttBaglan(b, yeniKimlik('dv', 'yenidv00001', ANAHTAR_DV)), 0, 'dv rc');
+    const uyg = Array.from(D.araci.istemciler).filter((c) => c.baglandi).map((c) => `${c.iid}:${c.app}`).sort().join(',');
+    esit(uyg, 'yenidcb0001:dcb,yenidv00001:dv', 'uygulama etiketleri');
+    a.kapat(); b.kapat();
+  });
+
+  await sina('yeni kimlik: yanlis imza / baska kurulumun imzasi / yanlis uygulama anahtari -> rc 4', async () => {
+    const denemeler = [
+      { kimlik: 'digicbserver-sahte00001', kullanici: 'digicbserver', parola: `dcbs1.dcb.${'a'.repeat(64)}` },
+      { kimlik: 'digicbserver-sahte00002', kullanici: 'digicbserver', parola: `dcbs1.dcb.${imza(ANAHTAR_DCB, 'digicbserver-baskasi001')}` },
+      { kimlik: 'digicbserver-sahte00003', kullanici: 'digicbserver', parola: `dcbs1.dv.${imza(ANAHTAR_DCB, 'digicbserver-sahte00003')}` },
+      { kimlik: 'digicbserver-sahte00004', kullanici: 'dvcb', parola: `dcbs1.dcb.${imza(ANAHTAR_DCB, 'digicbserver-sahte00004')}` },
+      { kimlik: 'chwi-sahte00005', kullanici: 'digicbserver', parola: `dcbs1.dcb.${imza(ANAHTAR_DCB, 'chwi-sahte00005')}` },
+      { kimlik: 'baska-uygulama', kullanici: 'digicbserver', parola: `dcbs1.dcb.${imza(ANAHTAR_DCB, 'baska-uygulama')}` },
+    ];
+    for (const o of denemeler) {
+      const c = await istemci(D.port);
+      esit(await mqttBaglan(c, o), 4, `rc (${o.kimlik})`);
+      await c.bekle((e) => e.t === 'CLOSE', 2000);
+    }
+  });
+
+  await sina('anahtar tanimli degilse yeni kimlik reddedilir ve uyarilir', async () => {
+    const c = await istemci(B.port);
+    esit(await mqttBaglan(c, yeniKimlik('dcb', 'anahtarsiz01', ANAHTAR_DCB)), 4, 'rc');
+    if (!B.log.kayit.warn.some((m) => m.includes('uygulama anahtari eksik'))) { throw new Error('baslangic uyarisi yok'); }
+  });
+
+  await sina('eski surum yeni kimlik onekini kullanamaz -> rc 2', async () => {
+    const c = await istemci(D.port);
+    esit(await mqttBaglan(c, { kimlik: 'digicbserver-eskitaklit1', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 2, 'rc');
+  });
+
+  await sina('kopru: eski surum ile yeni surum birbirini duyar (presence, ses, tutulan)', async () => {
+    const eski = await istemci(D.port);
+    esit(await mqttBaglan(eski, { kimlik: 'chwi-kopruesk01', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'eski rc');
+    const yeni = await istemci(D.port);
+    esit(await mqttBaglan(yeni, yeniKimlik('dcb', 'kopruyen01', ANAHTAR_DCB)), 0, 'yeni rc');
+    yeni.mqtt(abonePaketi(1, [['digicbserver/p/+', 1], ['digicbserver/a/21/+', 0]]));
+    esit((await yeni.bekle((e) => e.t === 'SUBACK', 2000)).kodlar.join(','), '1,0', 'yeni suback');
+    eski.mqtt(abonePaketi(1, [['chwi/p/+', 1], ['chwi/a/21/+', 0], ['digicbserver/p/+', 0]]));
+    esit((await eski.bekle((e) => e.t === 'SUBACK', 2000)).kodlar.join(','), '1,0,128', 'eski suback (yeni onek reddedilir)');
+    eski.mqtt(yayinPaketi('chwi/p/kopruesk01', JSON.stringify({ ch: 21, name: 'ESKI', tx: false }), 1, true, 5));
+    const p1 = await yeni.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/p/kopruesk01', 2000);
+    esit(JSON.parse(p1.yuk).name, 'ESKI', 'eski presence yeniye');
+    yeni.mqtt(yayinPaketi('digicbserver/a/21/kopruyen01', 'SES-YENI', 0, false, 0));
+    await eski.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/a/21/kopruyen01' && e.yuk === 'SES-YENI', 2000);
+    await bekle(700);   // kanal kilidi boşalsın
+    eski.mqtt(yayinPaketi('chwi/a/21/kopruesk01', 'SES-ESKI', 0, false, 0));
+    await yeni.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/a/21/kopruesk01' && e.yuk === 'SES-ESKI', 2000);
+    yeni.mqtt(yayinPaketi('digicbserver/p/kopruyen01', JSON.stringify({ ch: 21, name: 'YENI', tx: false }), 1, true, 6));
+    await eski.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/p/kopruyen01', 2000);
+    // Geç abone: tutulanlar kendi öneklerinde gelir
+    const gecYeni = await istemci(D.port);
+    esit(await mqttBaglan(gecYeni, yeniKimlik('dv', 'kopruge01', ANAHTAR_DV)), 0, 'gec yeni rc');
+    gecYeni.mqtt(abonePaketi(2, [['digicbserver/p/+', 0]]));
+    const t1 = await gecYeni.topla((e) => e.t === 'PUBLISH', 400);
+    esit(t1.map((e) => e.konu).filter((k) => k.includes('kopru')).sort().join(','),
+      'digicbserver/p/kopruesk01,digicbserver/p/kopruyen01', 'gec yeni tutulanlar');
+    const gecEski = await istemci(D.port);
+    esit(await mqttBaglan(gecEski, { kimlik: 'chwi-koprugeske', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'gec eski rc');
+    gecEski.mqtt(abonePaketi(2, [['chwi/p/+', 0]]));
+    const t2 = await gecEski.topla((e) => e.t === 'PUBLISH', 400);
+    esit(t2.map((e) => e.konu).filter((k) => k.includes('kopru')).sort().join(','),
+      'chwi/p/kopruesk01,chwi/p/kopruyen01', 'gec eski tutulanlar');
+    // Yeni sürüm eski önekle yayın yapamaz
+    yeni.mqtt(yayinPaketi('chwi/a/21/kopruyen01', 'YASAK', 0, false, 0));
+    esit((await eski.topla((e) => e.t === 'PUBLISH' && e.yuk === 'YASAK', 300)).length, 0, 'yeni surum eski onekle yayinlayamaz');
+    for (const c of [eski, yeni, gecYeni, gecEski]) { c.kapat(); }
+  });
+
+  await sina('kopru: vasiyet eski onekten ice cevrilir, yeniye ulasir', async () => {
+    const yeni = await istemci(D.port);
+    esit(await mqttBaglan(yeni, yeniKimlik('dcb', 'vasiyetyen1', ANAHTAR_DCB)), 0, 'rc');
+    yeni.mqtt(abonePaketi(1, [['digicbserver/p/+', 0]]));
+    await yeni.bekle((e) => e.t === 'SUBACK', 2000);
+    const eski = await istemci(D.port);
+    esit(await mqttBaglan(eski, { kimlik: 'chwi-vasiyetesk', kullanici: 'dvcb', parola: 'dvcb-27MHz', surev: 30,
+      vasiyet: { konu: 'chwi/p/vasiyetesk', yuk: Buffer.alloc(0), qos: 1, tut: true } }), 0, 'eski rc');
+    await bekle(50);
+    eski.kapat();
+    await yeni.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/p/vasiyetesk' && e.yuk === '', 2000);
+    yeni.kapat();
+  });
+
+  await sina('yonetici dürtmesi eski surum hedefe eski onekle ulasir (kimlik ayni kurulum)', async () => {
+    const eski = await istemci(D.port);
+    esit(await mqttBaglan(eski, { kimlik: 'chwi-durtesk001', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'rc');
+    eski.mqtt(abonePaketi(1, [['chwi/x/durtesk001', 0]]));
+    await eski.bekle((e) => e.t === 'SUBACK', 2000);
+    const h = Array.from(D.araci.istemciler).find((c) => c.iid === 'durtesk001');
+    esit(h.kimlik, 'digicbserver-durtesk001', 'ic kimlik');
+    esit(D.araci.durt(h, 'm'), true, 'durt');
+    await eski.bekle((e) => e.t === 'PUBLISH' && e.konu === 'chwi/x/durtesk001' && e.yuk === 'm', 2000);
+    eski.kapat();
+  });
+
+  await sina('gecis bitti: eski surum rc 5, yeni surum baglanir', async () => {
+    const eski = await istemci(E.port);
+    esit(await mqttBaglan(eski, { kimlik: 'chwi-gecisbitt1', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 5, 'eski rc');
+    const yeni = await istemci(E.port);
+    esit(await mqttBaglan(yeni, yeniKimlik('dcb', 'gecisyeni1', ANAHTAR_DCB)), 0, 'yeni rc');
+    yeni.kapat();
+  });
+
+  await sina('gecis suresi dolunca bagli eski surum dusurulur, yeni kalir', async () => {
+    const F = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV },
+      legacyUntil: new Date(Date.now() + 1200).toISOString() } }, 'F');
+    const eski = await istemci(F.port);
+    esit(await mqttBaglan(eski, { kimlik: 'chwi-surdolan01', kullanici: 'dvcb', parola: 'dvcb-27MHz' }), 0, 'eski rc');
+    const yeni = await istemci(F.port);
+    esit(await mqttBaglan(yeni, yeniKimlik('dv', 'surkalan01', ANAHTAR_DV)), 0, 'yeni rc');
+    await eski.bekle((e) => e.t === 'CLOSE', 4000);
+    esit(yeni.kapandi, false, 'yeni bagli');
+    yeni.kapat();
+  });
+
   // Temizlik
   for (const c of acik) { c.kapat(); }
   for (const srv of kaynaklar) { srv.close(); }
-  for (const a of [A, B, C]) {
+  for (const a of [A, B, C, D, E]) {
     if (a.araci) { /* zamanlayıcılar unref'li */ }
   }
 
