@@ -1146,6 +1146,58 @@ async function main() {
     if (D.log.kayit.warn.some((m) => m.includes('uygulama anahtari eksik'))) { throw new Error('gereksiz uyari'); }
   });
 
+  await sina('susturma: ses/SSTV/etkilesim sessizce atilir, TX digerlerine gizlenir, kendisine asli gider, sure biter', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const d = await istemci(A.port);
+    esit(await mqttBaglan(d, { kimlik: 'kk-sus-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc d');
+    d.mqtt(abonePaketi(7, [['chwi/a/41/+', 0], ['chwi/a/24/+', 0], ['chwi/p/+', 0], ['chwi/e/dinleyici01/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const s1 = await istemci(A.port);
+    esit(await mqttBaglan(s1, { kimlik: 'chwi-susturx001', kullanici: 'u1', parola: 'p1' }), 0, 'rc s1');
+    s1.mqtt(abonePaketi(8, [['chwi/p/+', 0]]));
+    await s1.bekle((e) => e.t === 'SUBACK', 2000);
+    const s2 = await istemci(A.port);
+    esit(await mqttBaglan(s2, { kimlik: 'chwi-susturx002', kullanici: 'u1', parola: 'p1' }), 0, 'rc s2');
+    const pr = (e) => e.t === 'PUBLISH' && e.konu === 'chwi/p/susturx001';
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+    const tx = (e) => JSON.parse(e.yuk).tx;
+
+    s1.mqtt(yayinPaketi('chwi/p/susturx001', JSON.stringify({ name: 'SUS', ch: 41, tx: true }), 0, true, 0));
+    esit(tx(await d.bekle(pr, 2000)), true, 'susturmadan once tx gorunur');
+    // Susturuldu: yayındaki presence diğerlerine TX'siz yeniden gider
+    A.araci.esitUygula({ ok: true, mutes: { susturx001: 0 } });
+    esit(tx(await d.bekle(pr, 2000)), false, 'susturulunca tx gizlendi');
+    // Ses, SSTV, etkileşim atılır; kanal kilidini almaz (s2 hemen konuşur)
+    s1.mqtt(yayinPaketi('chwi/a/41/susturx001', 'sus-ses', 0, false, 0));
+    s1.mqtt(yayinPaketi('chwi/p/susturx001', JSON.stringify({ name: 'SUS', ch: 24, tx: true, sst: true }), 0, true, 0));
+    s1.mqtt(yayinPaketi('chwi/a/24/susturx001', 'sus-sstv', 0, false, 0));
+    s1.mqtt(yayinPaketi('chwi/e/dinleyici01/susturx001', '{"t":"selam"}', 0, false, 0));
+    s2.mqtt(yayinPaketi('chwi/a/41/susturx002', 's2-ses', 0, false, 0));
+    const olaylar = await d.topla((e) => e.t === 'PUBLISH', 400);
+    esit(olaylar.filter(ses).map((e) => e.yuk).join(','), 's2-ses', 'yalniz s2 duyulur');
+    esit(olaylar.some((e) => e.konu.startsWith('chwi/e/')), false, 'etkilesim atildi');
+    const p2 = olaylar.filter(pr).map((e) => JSON.parse(e.yuk));
+    esit(p2.length > 0 && p2.every((j) => j.tx === false && j.sst === false), true, 'tx/sst gizli');
+    // Kendisine aslı gider (hiçbir şey fark etmez)
+    const kendi = (await s1.topla(pr, 300)).map((e) => JSON.parse(e.yuk));
+    esit(kendi.some((j) => j.tx === true), true, 'kendisi asli gorur');
+    // Kaldırıldı: TX geri gelir, ses geçer
+    A.araci.esitUygula({ ok: true, mutes: {} });
+    esit(tx(await d.bekle(pr, 2000)), true, 'kaldirilinca tx gorunur');
+    await bekleMs(700);
+    s1.mqtt(yayinPaketi('chwi/a/41/susturx001', 'serbest', 0, false, 0));
+    esit((await d.topla(ses, 300)).map((e) => e.yuk).join(','), 'serbest', 'kaldirilinca ses gecer');
+    // Süresi dolmuş susturma etkisiz
+    A.araci.esitUygula({ ok: true, mutes: { susturx001: Math.floor(Date.now() / 1000) - 5 } });
+    s1.mqtt(yayinPaketi('chwi/a/41/susturx001', 'sure-bitti', 0, false, 0));
+    esit((await d.topla(ses, 300)).map((e) => e.yuk).join(','), 'sure-bitti', 'suresi dolan susturma etkisiz');
+    // Eski web (mutes alanı yok) önceki listeyi bozmaz
+    A.araci.esitUygula({ ok: true, mutes: { susturx001: 0 } });
+    A.araci.esitUygula({ ok: true });
+    esit(A.araci.susturuldu(Array.from(A.araci.istemciler).find((c) => c.iid === 'susturx001')), true, 'alan yoksa liste korunur');
+    A.araci.esitUygula({ ok: true, mutes: {} });
+  });
+
   await sina('yonetici kesti: Digi CB disi istemci 10 dk yeniden baglanamaz, sure bitince baglanir', async () => {
     const k1 = await istemci(A.port);
     esit(await mqttBaglan(k1, { kimlik: 'chwi-kesik00001', kullanici: 'u1', parola: 'p1' }), 0, 'ilk baglanti');

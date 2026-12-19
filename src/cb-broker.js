@@ -79,6 +79,10 @@
  *     (yalnız kendi anahtarıyla). "digicbserver/x" dürtmesi yalnız izinli türde ('k': kick/block, 'u': unlatch,
  *     'm': message) ve yalnız normal kullanıcıya (yöneticiye / başka moderatöre değil). Moderatörde
  *     üstüne konuş ve özel oda YOKTUR. Kimliği ve konuları başka bağlantıdan kullanılamaz.
+ *   • mutes ({"<kurulum>": bitiş unix sn | 0 = süresiz}): SUSTURMA. Kişi bağlı kalır, dinler, PTT'ye basar; ama sesi
+ *     (SSTV dahil) ve Digi CB etkileşimleri (digicbserver/e/) SESSİZCE atılır, kanal kilidini almaz. Presence'ındaki
+ *     tx/sst/ovr/brk diğer abonelere gizlenir (kendisine aslı gider): kimse onu "yayında" görmez, kendisi de bir şey fark etmez.
+ *     Yönetici / moderatör susturulamaz. Hiçbir dürtme gönderilmez.
  *   Web'e ulaşılamazsa son bilinen durum geçerli kalır; DVPX hiçbir şekilde etkilenmez.
  *
  * KANAL KİLİDİ (konuşanın üstüne basılamaz — hangi uygulama olursa olsun):
@@ -371,6 +375,19 @@ function uygulamaImzasi(anahtar, cid) {
   return crypto.createHmac('sha256', anahtar).update(String(cid), 'utf8').digest('hex');
 }
 
+
+/** Susturulanın presence'ı: tx/sst/ovr false, brk silinir (diğerleri onu yayında görmesin). Değişiklik yoksa aynı Buffer. */
+function presenceGizle(yuk) {
+  try {
+    const j = JSON.parse(yuk.toString('utf8'));
+    if (!j || typeof j !== 'object' || Array.isArray(j)) { return yuk; }
+    let d = false;
+    for (const k of ['tx', 'sst', 'ovr']) { if (j[k] === true) { j[k] = false; d = true; } }
+    if ('brk' in j) { delete j.brk; d = true; }
+    return d ? Buffer.from(JSON.stringify(j), 'utf8') : yuk;
+  } catch (err) { return yuk; }
+}
+
 /** Konunun sahibi: digicbserver/p/<id>, digicbserver/q/<oda>/<id> ya da digicbserver/a/<kanal>/<id> → { tur: 'p'|'q'|'a', id } */
 function konuSahibi(k) {
   const p = k.split('/');
@@ -415,7 +432,7 @@ class CbAraci {
     this.tutulan = new Map();
     this.sonrakiId = 1;
     this.supurTimer = null;
-    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0 };
+    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0, susturDusen: 0 };
     /** kanal -> { c: kanalı tutan (konuşan) istemci, son: son ses çerçevesinin zamanı } */
     this.kanalKilidi = new Map();
     /** Özel odalar: oda (yöneticinin kurulum kimliği) -> { kanal, ad, davetli: Set, uyeler: Set, kapanis: zamanlayıcı } */
@@ -433,6 +450,7 @@ class CbAraci {
       adTeslim: [],                       // teslim edilen ad değişiklikleri (sonraki eşitlemede web'e bildirilir)
       adGonderim: new Map(),              // kurulum -> { nick, zaman }: aynı değişiklik ikinci kez gönderilmez
       kesilen: new Map(),                 // kurulum -> bitiş zamanı (ms): yönetici kesti, KESIK_BEKLEME_MS bağlanamaz
+      sessiz: new Map(),                  // kurulum -> bitiş zamanı (ms, 0 = süresiz): SUSTURULAN (sesi sessizce atılır)
     };
   }
 
@@ -472,6 +490,21 @@ class CbAraci {
     if (this.yonetici(c)) { return !(k.ad && this.web.korunan.has(adIskeleti(k.ad))); }
     const m = this.moderator(c);
     return !!m && m.p.has('talkover') && !this.moderator(k) && !this.korunanAd(k.ad);
+  }
+
+  /** İstemci şu an susturulmuş mu? Yönetici / moderatör / anons hiçbir zaman. */
+  susturuldu(c) {
+    if (!c.iid || this.web.sessiz.size === 0) { return false; }
+    const t = this.web.sessiz.get(c.iid);
+    if (t === undefined || (t !== 0 && Date.now() >= t)) { return false; }
+    return c.app !== ANONS_UYGULAMA && !this.yonetici(c) && !this.moderator(c);
+  }
+
+  /** Susturma durumu değişen istemcinin son presence'ı diğerlerine yeniden yayınlanır (TX göstergesi gizlenir / geri gelir). */
+  presenceYenile(c) {
+    const p = c.sonPresence;
+    if (!p || c.kapali) { return; }
+    this.yay(p.konu, this.susturuldu(c) ? presenceGizle(p.yuk) : p.yuk, p.qos, p.tut, c);
   }
 
   /** Ad şu an korunan bir ad mı (yönetici ya da moderatör)? Moderatör dürtmesinde hedef olamaz. */
@@ -787,6 +820,23 @@ class CbAraci {
         }
       }
       this.web.modlar = mod;
+      // Susturma: alan yoksa (eski web) önceki liste korunur
+      if (j.mutes && typeof j.mutes === 'object' && !Array.isArray(j.mutes)) {
+        const onceki = new Set(Array.from(this.istemciler).filter((c) => c.baglandi && !c.kapali && this.susturuldu(c)));
+        const ss = new Map();
+        for (const [id, t] of Object.entries(j.mutes)) {
+          if (/^[A-Za-z0-9_-]{8,64}$/.test(id) && Number.isFinite(Number(t))) { ss.set(id, Number(t) > 0 ? Number(t) * 1000 : 0); }
+        }
+        this.web.sessiz = ss;
+        for (const c of this.istemciler) {
+          if (!c.baglandi || c.kapali) { continue; }
+          const simdi = this.susturuldu(c);
+          if (simdi !== onceki.has(c)) {
+            this.log.info(`CB: ${simdi ? 'susturuldu' : 'susturma kalkti'} ${c.kimlik}`);
+            if (c.tx || c.sstv) { this.presenceYenile(c); }
+          }
+        }
+      }
       this.web.tamam = true;
 
       this.adDegistir(j.rename);
@@ -1270,6 +1320,9 @@ class CbAraci {
     const yuk = govde.subarray(p);
 
     const icKonu = konuGecerli(konu.s) ? this.iceCevir(c, konu.s) : null;
+    c.yayinQos = qos;
+    c.yayinTut = tut;
+    c.yukYerine = null;
     if (icKonu !== null && this.yonetimIzni(c, icKonu, yuk)) {
       const simdi = Date.now();
       if (simdi - c.yayinPencere >= 1000) {
@@ -1280,10 +1333,14 @@ class CbAraci {
       if (c.yayinSayi > YAYIN_LIMITI) {
         c.dusen += 1;
         this.sayac.hizDusen += 1;
+      } else if (c.yukYerine) {
+        // Susturulan: diğerlerine TX'siz presence, kendisine aslı
+        this.yay(icKonu, c.yukYerine, qos, tut, c, yuk);
       } else {
         this.yay(icKonu, yuk, qos, tut);
       }
     }
+    c.yukYerine = null;
     // Geçersiz/digicbserver dışı konular yok sayılır; QoS1 yine de onaylanır.
 
     if (qos === 1) {
@@ -1348,6 +1405,7 @@ class CbAraci {
         return false;
       }
       c.etkilesimSon = simdi;
+      if (this.susturuldu(c)) { this.sayac.susturDusen += 1; return false; }   // susturulan: sessizce atılır
       return true;
     }
     const s = konuSahibi(konu);
@@ -1383,12 +1441,25 @@ class CbAraci {
           c.sstv = j.sst === true && j.tx === true;
           c.ustune = j.ovr === true;   // yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
           if (typeof j.brk === 'number' && j.tx !== true) { c.breakZaman = Date.now(); }
+          // Susturma: son presence saklanır (durum değişince yeniden yayınlanır); susturulanın TX'i diğerlerine gizlenir
+          if (s.tur === 'p') { c.sonPresence = { konu, yuk: Buffer.from(yuk), qos: c.yayinQos || 0, tut: c.yayinTut === true }; }
+          if (this.susturuldu(c)) {
+            const g = presenceGizle(yuk);
+            if (g !== yuk) { c.yukYerine = g; }
+          }
         }
       }
       return true;
     }
     // Ses / audio
     const simdi = Date.now();
+    // Susturulan: sesi (SSTV dahil) sessizce atılır, kanal kilidini almaz; istemciye hiçbir şey bildirilmez.
+    if (this.susturuldu(c)) {
+      c.sonSes = simdi;
+      c.dusen += 1;
+      this.sayac.susturDusen += 1;
+      return false;
+    }
     if (c.kesik) {
       if (simdi - c.sonSes > SES_SUSMA_MS) {
         c.kesik = false;            // istemci sustu: yeni yayın serbest
@@ -1450,7 +1521,7 @@ class CbAraci {
    * Bir yayını tutar (gerekirse) ve abonelere iletir.
    * qos: yayıncının QoS'u. Giden QoS daima 0'dır (bkz. başlık notu).
    */
-  yay(konu, yuk, qos, tut) {
+  yay(konu, yuk, qos, tut, sahip = null, sahipYuk = null) {
     this.sayac.yayin += 1;
 
     if (tut) {
@@ -1476,6 +1547,16 @@ class CbAraci {
     for (const alici of this.istemciler) {
       if (!alici.baglandi || alici.kapali) { continue; }
       if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
+      // Susturulan yayıncının kendisi: aslını alır (sahipYuk) ya da yeniden yayında hiç almaz (zaten aslı onda)
+      if (sahip !== null && alici === sahip) {
+        if (sahipYuk === null) { continue; }
+        let en = -1;
+        for (const [f, v] of alici.abonelikler) { if (v > en && eslesir(f, konu)) { en = v; } }
+        if (en < 0) { continue; }
+        const k = alici.eski ? this.disaCevir(alici, konu) : konu;
+        this.gonderSoket(alici, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(k), sahipYuk]))));
+        continue;
+      }
       let enYuksek = -1;
       for (const [f, verilen] of alici.abonelikler) {
         if (verilen > enYuksek && eslesir(f, konu)) { enYuksek = verilen; }
