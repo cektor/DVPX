@@ -693,7 +693,7 @@ async function main() {
     d.kapat(); kon.kapat(); sahte.kapat(); adm.kapat();
   });
 
-  await sina('moderator: adi korunur, yalniz izinli durtme, yalniz normal kullaniciya; ovr/ozel oda yok; yonetici moderatoru durtebilir', async () => {
+  await sina('moderator: adi korunur, yalniz izinli durtme, yalniz normal kullaniciya; ovr yalniz talkover izniyle; ozel oda yok; yonetici moderatoru durtebilir', async () => {
     const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
     const h = (x) => crypto.createHash('sha256').update(x).digest('hex');
     const admAnahtar = 'ef'.repeat(32);
@@ -766,6 +766,28 @@ async function main() {
     mod.mqtt(yayinPaketi('chwi/a/34/mdmod00001', 'm-ustune', 0, false, 0));
     g = (await d.topla(ses, 300)).map((e) => e.yuk);
     esit(g.join(','), 'n-1', 'moderator ovr yok');
+
+    // 4b) `talkover` izinli moderatör: normal kullanıcının üstüne konuşur (o düşer), diğer moderatörün üstüne konuşamaz.
+    A.araci.web.modlar.get(h(modAnahtar)).p.add('talkover');
+    await bekleMs(800);   // kilit boşalsın
+    Array.from(A.araci.istemciler).find((c) => c.iid === 'mdnormal01').dusurZaman = 0;   // 2. adımdaki düşürmenin tekrar penceresi
+    nor.mqtt(yayinPaketi('chwi/a/34/mdnormal01', 'n-2', 0, false, 0));
+    await bekleMs(40);
+    mod.mqtt(yayinPaketi('chwi/a/34/mdmod00001', 'm-ovr', 0, false, 0));
+    const dd = (await durtme(nor, 'mdnormal01')).map((e) => e.yuk).join(',');
+    esit(dd, 'u', 'moderator ustune: normal dusurulur');
+    nor.mqtt(yayinPaketi('chwi/a/34/mdnormal01', 'n-kesik', 0, false, 0));
+    g = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(g.join(','), 'n-2,m-ovr', 'moderator ustune konustu');
+    await bekleMs(800);
+    mod2.mqtt(yayinPaketi('chwi/a/34/mdmod00002', 'm2-1', 0, false, 0));
+    await bekleMs(40);
+    mod.mqtt(yayinPaketi('chwi/a/34/mdmod00001', 'm-ovr2', 0, false, 0));
+    g = (await d.topla(ses, 300)).map((e) => e.yuk);
+    esit(g.join(','), 'm2-1', 'moderator diger moderatoru kesemez');
+    esit((await durtme(mod2, 'mdmod00002')).length, 0, 'moderatore dusurme yok');
+    A.araci.web.modlar.get(h(modAnahtar)).p.delete('talkover');
+    await bekleMs(800);
 
     // 5) Moderatör özel oda açamaz.
     mod.mqtt(abonePaketi(9, [['chwi/oz/mdmod00001', 0]]));
@@ -1087,6 +1109,55 @@ async function main() {
     await eski.bekle((e) => e.t === 'CLOSE', 4000);
     esit(yeni.kapandi, false, 'yeni bagli');
     yeni.kapat();
+  });
+
+  await sina('acil anons: konusanin ustune basar, kimse anonsun ustune basamaz, AFAD adi korunur', async () => {
+    const ANAHTAR_ANONS = 'anons-test-anahtari-0123456789abcdef01234567';
+    const G = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV, anons: ANAHTAR_ANONS } } }, 'G');
+    const dinleyici = await istemci(G.port);
+    esit(await mqttBaglan(dinleyici, yeniKimlik('dcb', 'anonsdinle1', ANAHTAR_DCB)), 0, 'dinleyici rc');
+    dinleyici.mqtt(abonePaketi(5, [['digicbserver/a/9/+', 0]]));
+    await dinleyici.bekle((e) => e.t === 'SUBACK', 2000);
+    const konusan = await istemci(G.port);
+    esit(await mqttBaglan(konusan, yeniKimlik('dcb', 'anonskonus1', ANAHTAR_DCB)), 0, 'konusan rc');
+    const anons = await istemci(G.port);
+    esit(await mqttBaglan(anons, yeniKimlik('anons', 'afadanons01', ANAHTAR_ANONS)), 0, 'anons rc');
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/a/9/');
+
+    konusan.mqtt(yayinPaketi('digicbserver/a/9/anonskonus1', 'k-1', 0, false, 0));
+    await bekle(40);
+    anons.mqtt(yayinPaketi('digicbserver/a/9/afadanons01', 'deprem-1', 0, false, 0));
+    await bekle(40);
+    konusan.mqtt(yayinPaketi('digicbserver/a/9/anonskonus1', 'k-2', 0, false, 0));
+    anons.mqtt(yayinPaketi('digicbserver/a/9/afadanons01', 'deprem-2', 0, false, 0));
+    const gelen = (await dinleyici.topla(ses, 300)).map((e) => e.yuk);
+    esit(gelen.join(','), 'k-1,deprem-1,deprem-2', 'anons onceligi');
+
+    // Başka biri "AFAD" (ya da Türkçe harfli benzeri) adıyla görünemez.
+    const taklit = await istemci(G.port);
+    esit(await mqttBaglan(taklit, yeniKimlik('dv', 'afadtaklit1', ANAHTAR_DV)), 0, 'taklit rc');
+    taklit.mqtt(yayinPaketi('digicbserver/p/afadtaklit1', JSON.stringify({ name: 'Afad', ch: 9, tx: false }), 0, false, 0));
+    await taklit.bekle((e) => e.t === 'CLOSE', 3000);
+  });
+
+  await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {
+    const c = await istemci(D.port);
+    esit(await mqttBaglan(c, yeniKimlik('anons', 'afadanahtarsiz', 'yanlis-anahtar-0123456789abcdef0123456789')), 4, 'rc');
+    if (D.log.kayit.warn.some((m) => m.includes('uygulama anahtari eksik'))) { throw new Error('gereksiz uyari'); }
+  });
+
+  await sina('yonetici kesti: Digi CB disi istemci 10 dk yeniden baglanamaz, sure bitince baglanir', async () => {
+    const k1 = await istemci(A.port);
+    esit(await mqttBaglan(k1, { kimlik: 'chwi-kesik00001', kullanici: 'u1', parola: 'p1' }), 0, 'ilk baglanti');
+    const ic = Array.from(A.araci.istemciler).find((c) => c.iid === 'kesik00001');
+    A.araci.kesDurt(ic, 'yonetici-kesti');
+    await k1.bekle((e) => e.t === 'CLOSE', 2000);
+    const k2 = await istemci(A.port);
+    esit(await mqttBaglan(k2, { kimlik: 'chwi-kesik00001', kullanici: 'u1', parola: 'p1' }), 5, 'kesilen yeniden baglanamaz');
+    A.araci.web.kesilen.set('kesik00001', Date.now() - 1);
+    const k3 = await istemci(A.port);
+    esit(await mqttBaglan(k3, { kimlik: 'chwi-kesik00001', kullanici: 'u1', parola: 'p1' }), 0, 'sure bitince baglanir');
+    esit(A.araci.web.kesilen.has('kesik00001'), false, 'kayit silindi');
   });
 
   // Temizlik

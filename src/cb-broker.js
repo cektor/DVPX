@@ -92,7 +92,9 @@
  *   "SSTV sinyali almak istemiyorum" diyen Digi CB kullanıcıları resim sürerken konuşabilir, resim de kesilmez.
  *   Yönetici ÜSTÜNE KONUŞ: presence'ında "ovr":true bildiren DOĞRULANMIŞ yönetici meşgul kanalda
  *   konuşursa kilidi alır; o an konuşan mandaldan düşürülür (sesi atılır, uygulamasına 'u' dürtmesi
- *   gider). Konuşan da yöneticiyse (korumalı ad) kesilmez. Yönetici olmayanın "ovr"ı yok sayılır.
+ *   gider). Konuşan da yöneticiyse (korumalı ad) kesilmez. Web'den "talkover" izni verilmiş MODERATÖR de
+ *   üstüne konuşabilir; ama yalnız normal kullanıcıyı keser (yönetici / moderatör / korumalı ad kesilmez).
+ *   Yetkisizin "ovr"ı yok sayılır.
  *
  * ÖZEL ODA (Digi CB eki — yönetici bir kanalda yalnız davetlilerin duyduğu bir oda açar):
  *   Oda kimliği = yöneticinin kurulum kimliği. Konular:
@@ -126,8 +128,19 @@ const YENI_KULLANICI = 'digicbserver';
 const ESKI_ONEK = 'chwi/';
 const ESKI_KIMLIK_ONEK = 'chwi-';
 const UYGULAMALAR = ['dcb', 'dv'];
+/*
+ * ACİL ANONS İSTASYONU (dvpx-anons, AFAD deprem anonsu): isteğe bağlı üçüncü kimlik "anons".
+ * Anahtarı cb.appKeys.anons; yalnız bu makineden (loopback) bağlanabilir. Konuşmak istediği kanalda
+ * kilidi HER ZAMAN alır (konuşan mandaldan düşer); yönetici "üstüne konuş"u da onu kesemez.
+ * Adı (cb.announcerNames, varsayılan ["AFAD"]) korunur: başka istemci bu adla görünemez.
+ */
+const ANONS_UYGULAMA = 'anons';
+const ANONS_ADLARI_VARSAYILAN = ['AFAD'];
 const ANAHTAR_MIN = 32;
 const KES_GECIKME_MS = 400;
+// Yönetici/moderatör "kes"inden sonra Digi CB dışı istemci (Digi Voice CB, eski sürüm) bu süre yeniden bağlanamaz:
+// Digi CB uygulaması ctl.php'den kesme iletisini alıp kendisi durur; diğerleri hemen yeniden bağlanıyordu.
+const KESIK_BEKLEME_MS = 10 * 60 * 1000;
 const DUSUR_TEKRAR_MS = 5000; // aynı mandaldan düşürme komutunun ikinci kez uygulanmadığı süre   // kesmeden önce dürtmenin istemciye ulaşması için
 const MAX_FRAME = 64 * 1024;
 const MAX_MQTT_PAKET = 64 * 1024;
@@ -193,11 +206,17 @@ function okuAyar(cfg, log) {
     appKeys: {},
     legacy: c.legacy !== false,
     legacyUntil: null,
+    anonsAdlari: new Set(),
   };
   const ak = (c.appKeys && typeof c.appKeys === 'object') ? c.appKeys : {};
   for (const u of UYGULAMALAR) {
     if (typeof ak[u] === 'string' && ak[u].length >= ANAHTAR_MIN) { ayar.appKeys[u] = ak[u]; }
   }
+  if (typeof ak[ANONS_UYGULAMA] === 'string' && ak[ANONS_UYGULAMA].length >= ANAHTAR_MIN) {
+    ayar.appKeys[ANONS_UYGULAMA] = ak[ANONS_UYGULAMA];
+  }
+  const adlar = Array.isArray(c.announcerNames) ? c.announcerNames : ANONS_ADLARI_VARSAYILAN;
+  for (const a of adlar) { const sk = adIskeleti(a); if (sk) { ayar.anonsAdlari.add(sk); } }
   if (c.legacyUntil !== undefined && c.legacyUntil !== null) {
     const t = Date.parse(String(c.legacyUntil));
     if (Number.isFinite(t)) { ayar.legacyUntil = t; } else { log.warn(`CB: cb.legacyUntil okunamadi: ${c.legacyUntil}`); ayar.legacy = false; }
@@ -408,11 +427,12 @@ class CbAraci {
       korunan: new Set(),                 // korumalı ad iskeletleri
       yoneticiler: new Map(),             // sha256(anahtar) -> { nick, id }
       modKorunan: new Set(),              // moderatör CB adı iskeletleri
-      modlar: new Map(),                  // sha256(anahtar) -> { nick, id, p: Set('kick'|'unlatch'|'message'|'block') }
+      modlar: new Map(),                  // sha256(anahtar) -> { nick, id, p: Set('kick'|'unlatch'|'message'|'block'|'talkover') }
       suruyor: false,
       hata: 0,
       adTeslim: [],                       // teslim edilen ad değişiklikleri (sonraki eşitlemede web'e bildirilir)
       adGonderim: new Map(),              // kurulum -> { nick, zaman }: aynı değişiklik ikinci kez gönderilmez
+      kesilen: new Map(),                 // kurulum -> bitiş zamanı (ms): yönetici kesti, KESIK_BEKLEME_MS bağlanamaz
     };
   }
 
@@ -441,6 +461,17 @@ class CbAraci {
     if (!c.yoneticiHash || this.yonetici(c)) { return null; }
     const m = this.web.modlar.get(c.yoneticiHash);
     return m && m.id === c.iid ? m : null;
+  }
+
+  /**
+   * "Üstüne konuş": c, konuşan k'nin yayınını kesebilir mi? Yönetici: yönetici / korumalı ad / anons dışında herkesi.
+   * `talkover` izinli moderatör: yalnız normal kullanıcıyı (yönetici, moderatör ve korunan adlar kesilmez).
+   */
+  ustuneYetkili(c, k) {
+    if (k.app === ANONS_UYGULAMA || this.yonetici(k)) { return false; }
+    if (this.yonetici(c)) { return !(k.ad && this.web.korunan.has(adIskeleti(k.ad))); }
+    const m = this.moderator(c);
+    return !!m && m.p.has('talkover') && !this.moderator(k) && !this.korunanAd(k.ad);
   }
 
   /** Ad şu an korunan bir ad mı (yönetici ya da moderatör)? Moderatör dürtmesinde hedef olamaz. */
@@ -649,6 +680,9 @@ class CbAraci {
   kesDurt(c, neden) {
     if (c.kapali || c.kesiliyor) { return; }
     c.kesiliyor = true;
+    if (c.iid && c.app !== 'dcb' && (neden === 'yonetici-kesti' || neden === 'moderator-kesti')) {
+      this.web.kesilen.set(c.iid, Date.now() + KESIK_BEKLEME_MS);
+    }
     this.durt(c, 'k');
     this.log.info(`CB: istemci dusuruldu ${c.kimlik} (${neden})`);
     const t = setTimeout(() => this.kapat(c, neden, true), KES_GECIKME_MS);
@@ -660,6 +694,7 @@ class CbAraci {
     if (!ad) { return null; }
     if (this.web.engel.nick.has(String(ad).toUpperCase())) { return 'engelli-ad'; }
     const sk = adIskeleti(ad);
+    if (sk && this.ayar.anonsAdlari.has(sk) && c.app !== ANONS_UYGULAMA) { return 'korumali-ad'; }
     if (sk && this.web.korunan.has(sk)) {
       const y = this.yonetici(c);
       if (!y || adIskeleti(y.nick) !== sk) { return 'korumali-ad'; }
@@ -1131,7 +1166,7 @@ class CbAraci {
     }
     // Digi CB / Digi Voice: kullanıcı "digicbserver", parola "dcbs1.<uygulama>.<HMAC hex>",
     // istemci kimliği "digicbserver-<kurulum>". İmza istemci kimliğine bağlıdır (başka kurulumda geçmez).
-    const yeni = /^dcbs1\.(dcb|dv)\.([a-f0-9]{64})$/.exec(duzParola === null ? '' : duzParola);
+    const yeni = /^dcbs1\.(dcb|dv|anons)\.([a-f0-9]{64})$/.exec(duzParola === null ? '' : duzParola);
     if (yeni) {
       const anahtar = this.ayar.appKeys[yeni[1]];
       const kimlikTamam = kimlik.s.startsWith(KIMLIK_ONEK) && KIMLIK_RE.test(kimlik.s.slice(KIMLIK_ONEK.length));
@@ -1140,6 +1175,10 @@ class CbAraci {
       if (!kimlikTamam || !imzaTamam || !kullaniciTamam) {
         this.log.warn(`CB: gecersiz uygulama imzasi (istemci #${c.id}, kimlik ${kimlik.s}, ${c.ip})`);
         return this.connack(c, 4, true);
+      }
+      if (yeni[1] === ANONS_UYGULAMA && !/^(127\.|::1$)/.test(c.ip || '')) {
+        this.log.warn(`CB: anons kimligi yalniz yerelden baglanir (istemci #${c.id}, ${c.ip})`);
+        return this.connack(c, 5, true);
       }
       c.app = yeni[1];
       c.eski = false;
@@ -1174,6 +1213,15 @@ class CbAraci {
     if ((c.iid && this.web.engel.install.has(c.iid)) || (c.ip && this.web.engel.ip.has(c.ip))) {
       this.log.info(`CB: engelli istemci reddedildi ${kimlik.s}`);
       return this.connack(c, 5, true);
+    }
+    // Yönetici kesti (Digi CB dışı): bekleme süresince bağlanamaz / kicked: no reconnect for a while
+    const kesikBitis = c.iid ? this.web.kesilen.get(c.iid) : undefined;
+    if (kesikBitis !== undefined) {
+      if (Date.now() < kesikBitis && c.app !== 'dcb') {
+        this.log.info(`CB: kesilen istemci reddedildi ${kimlik.s}`);
+        return this.connack(c, 5, true);
+      }
+      if (Date.now() >= kesikBitis) { this.web.kesilen.delete(c.iid); }
     }
 
     // Aynı kimlik zaten bağlıysa eskisi düşürülür (vasiyeti yayınlanır).
@@ -1358,11 +1406,18 @@ class CbAraci {
       return true;
     }
     const k = this.kanalKilidi.get(kanal);
-    if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
-      if (c.ustune && this.yonetici(c) && !this.yonetici(k.c)
-          && !(k.c.ad && this.web.korunan.has(adIskeleti(k.c.ad)))) {
-        // Yönetici "Üstüne konuş": kanal yöneticinin olur, konuşan mandaldan düşer.
-        this.log.info(`CB: yonetici ustune konustu ${c.kimlik} (kanal ${kanal}, kesilen ${k.c.kimlik})`);
+    if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS && c.app === ANONS_UYGULAMA
+        && k.c.app !== ANONS_UYGULAMA) {
+      // Acil anons: kanal anonsun olur, konuşan mandaldan düşer (deprem uyarısı beklemez).
+      this.log.info(`CB: acil anons kanali aldi ${c.kimlik} (kanal ${kanal}, kesilen ${k.c.kimlik})`);
+      this.dusur(k.c);
+      k.c.kesik = true;
+      k.c.sonSes = simdi;
+      this.kanalKilidi.set(kanal, { c, son: simdi });
+    } else if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
+      if (c.ustune && this.ustuneYetkili(c, k.c)) {
+        // Yönetici / `talkover` izinli moderatör "Üstüne konuş": kanal onun olur, konuşan mandaldan düşer.
+        this.log.info(`CB: ${this.yonetici(c) ? 'yonetici' : 'moderator'} ustune konustu ${c.kimlik} (kanal ${kanal}, kesilen ${k.c.kimlik})`);
         this.dusur(k.c);
         k.c.kesik = true;
         k.c.sonSes = simdi;
