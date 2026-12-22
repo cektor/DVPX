@@ -350,9 +350,9 @@ async function main() {
   }
 
   // A: TLS var, özel kimlik. B: TLS yok, varsayılan kimlik. C: TLS listen.tls'ten.
-  const A = await sunucuKur({ cb: { user: 'u1', password: 'p1', tls: true, tlsCert: certYol, tlsKey: keyYol } }, 'A');
-  const B = await sunucuKur({ cb: {} }, 'B');
-  const C = await sunucuKur({ cb: { tls: true }, listen: { tls: { cert: certYol, key: keyYol } } }, 'C');
+  const A = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', tls: true, tlsCert: certYol, tlsKey: keyYol } }, 'A');
+  const B = await sunucuKur({ cb: { legacy: true } }, 'B');
+  const C = await sunucuKur({ cb: { legacy: true, tls: true }, listen: { tls: { cert: certYol, key: keyYol } } }, 'C');
 
   await sina('sunucu bulunamazsa cbBaslat null doner ve uyarir', async () => {
     const log = gunlukYap('bos');
@@ -986,7 +986,7 @@ async function main() {
   const imza = (anahtar, cid) => crypto.createHmac('sha256', anahtar).update(cid).digest('hex');
   const yeniKimlik = (app, iid, anahtar) => ({ kimlik: `digicbserver-${iid}`, kullanici: 'digicbserver',
     parola: `dcbs1.${app}.${imza(anahtar, `digicbserver-${iid}`)}` });
-  const D = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'D');
+  const D = await sunucuKur({ cb: { legacy: true, appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'D');
   const E = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV }, legacyUntil: '2020-01-01T00:00:00Z' } }, 'E');
   const bekle = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1113,7 +1113,7 @@ async function main() {
 
   await sina('acil anons: konusanin ustune basar, kimse anonsun ustune basamaz, AFAD adi korunur', async () => {
     const ANAHTAR_ANONS = 'anons-test-anahtari-0123456789abcdef01234567';
-    const G = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV, anons: ANAHTAR_ANONS } } }, 'G');
+    const G = await sunucuKur({ cb: { legacy: true, appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV, anons: ANAHTAR_ANONS } } }, 'G');
     const dinleyici = await istemci(G.port);
     esit(await mqttBaglan(dinleyici, yeniKimlik('dcb', 'anonsdinle1', ANAHTAR_DCB)), 0, 'dinleyici rc');
     dinleyici.mqtt(abonePaketi(5, [['digicbserver/a/9/+', 0]]));
@@ -1210,6 +1210,62 @@ async function main() {
     const k3 = await istemci(A.port);
     esit(await mqttBaglan(k3, { kimlik: 'chwi-kesik00001', kullanici: 'u1', parola: 'p1' }), 0, 'sure bitince baglanir');
     esit(A.araci.web.kesilen.has('kesik00001'), false, 'kayit silindi');
+  });
+
+  /* ── Eski sürüm (ortak parola) kimlik koruması ─────────────────────────── */
+  const ESKI = (iid, surev) => ({ kimlik: `chwi-${iid}`, kullanici: 'dvcb', parola: 'dvcb-27MHz', surev });
+  const sunucudaki = (S, iid) => Array.from(S.araci.istemciler).find((c) => c.baglandi && !c.kapali && c.iid === iid);
+
+  await sina('varsayilan ayar: eski ortak parola kabul edilmez (rc 5), imzali baglanir', async () => {
+    const V = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'V');
+    const e = await istemci(V.port);
+    esit(await mqttBaglan(e, ESKI('varsayilan01')), 5, 'eski rc');
+    const y = await istemci(V.port);
+    esit(await mqttBaglan(y, yeniKimlik('dcb', 'varsayilan02', ANAHTAR_DCB)), 0, 'imzali rc');
+    y.kapat();
+  });
+
+  await sina('eski surum bagli imzali kurulumu devralamaz (rc 2), imzali bagli kalir', async () => {
+    const y = await istemci(D.port);
+    esit(await mqttBaglan(y, yeniKimlik('dcb', 'korumali001', ANAHTAR_DCB)), 0, 'imzali rc');
+    const e = await istemci(D.port);
+    esit(await mqttBaglan(e, ESKI('korumali001')), 2, 'eski rc');
+    if (!sunucudaki(D, 'korumali001')) { throw new Error('imzali baglanti dusuruldu'); }
+    y.kapat();
+    await bekle(150);
+    const e2 = await istemci(D.port);
+    esit(await mqttBaglan(e2, ESKI('korumali001')), 2, 'imzali ayrildiktan sonra eski rc');
+  });
+
+  await sina('eski surum: baska adreste etkin kimlik devralinamaz (rc 3); ayni adres ve sessiz baglanti devralinir', async () => {
+    const a = await istemci(D.port);
+    esit(await mqttBaglan(a, ESKI('devralma001', 30)), 0, 'ilk rc');
+    const sa = sunucudaki(D, 'devralma001');
+    sa.ip = '203.0.113.7';
+    const b = await istemci(D.port);
+    esit(await mqttBaglan(b, ESKI('devralma001', 30)), 3, 'baska adres rc');
+    if (sunucudaki(D, 'devralma001') !== sa) { throw new Error('etkin baglanti dusuruldu'); }
+    sa.gorulen = Date.now() - 31000;
+    const c = await istemci(D.port);
+    esit(await mqttBaglan(c, ESKI('devralma001', 30)), 0, 'sessiz baglanti devralma rc');
+    await a.bekle((e) => e.t === 'CLOSE', 2000);
+    const d = await istemci(D.port);
+    esit(await mqttBaglan(d, ESKI('devralma001', 30)), 0, 'ayni adres devralma rc');
+    d.kapat();
+  });
+
+  await sina('imzali uygulama kendi kimligini baska adresten devralir', async () => {
+    const a = await istemci(D.port);
+    esit(await mqttBaglan(a, yeniKimlik('dcb', 'imzalidev01', ANAHTAR_DCB)), 0, 'ilk rc');
+    sunucudaki(D, 'imzalidev01').ip = '203.0.113.8';
+    const b = await istemci(D.port);
+    esit(await mqttBaglan(b, yeniKimlik('dcb', 'imzalidev01', ANAHTAR_DCB)), 0, 'devralma rc');
+    await a.bekle((e) => e.t === 'CLOSE', 2000);
+    b.kapat();
+  });
+
+  await sina('eski surum gecisi suresiz aciksa baslangicta uyarilir', async () => {
+    if (!D.log.kayit.warn.some((m) => m.includes('suresiz acik'))) { throw new Error('uyari yok'); }
   });
 
   // Temizlik

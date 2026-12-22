@@ -58,9 +58,11 @@
  *   parola "dcbs1.<uygulama>.<HMAC-SHA256(cb.appKeys[uygulama], istemci kimliği) küçük hex>"
  *   (uygulama: "dcb" Digi CB, "dv" Digi Voice). İmza kuruluma bağlıdır; kötüye kullanılan kurulum
  *   web panelinden engellenir. Anahtarlar YALNIZ sunucunun config.json'ındadır (depoya girmez).
- * GEÇİŞ: eski sürümler eski ortak parola (cb.user / cb.password, varsayılan dvcb / dvcb-27MHz) ve
- *   eski konu önekiyle cb.legacyUntil (ISO tarih) gelene kadar bağlanır; broker iki öneki birbirine
- *   çevirir. Tarih gelince bağlı eski sürümler düşürülür, yenileri rc 5 alır. cb.legacy=false hemen kapatır.
+ * GEÇİŞ (varsayılan KAPALI): cb.legacy=true (ya da cb.legacyUntil) verilirse eski sürümler eski ortak parola
+ *   (cb.user / cb.password, varsayılan dvcb / dvcb-27MHz) ve eski konu önekiyle cb.legacyUntil (ISO tarih)
+ *   gelene kadar bağlanır; broker iki öneki birbirine çevirir. Tarih gelince bağlı eski sürümler düşürülür,
+ *   yenileri rc 5 alır. Ortak parola kimliği kanıtlamadığından eski sürüm imzalı bir kurulumun kimliğini
+ *   kullanamaz, başka adresten etkin bir eski bağlantıyı da devralamaz (bkz. CONNECT).
  *
  * YÖNETİM (Digi CB web eşitlemesi, isteğe bağlı — cb.webSync {url, token, intervalMs}):
  *   Birkaç saniyede bir web'deki api/broker-sync.php'ye bağlı istemciler (kurulum
@@ -131,6 +133,8 @@ const YENI_KULLANICI = 'digicbserver';
  */
 const ESKI_ONEK = 'chwi/';
 const ESKI_KIMLIK_ONEK = 'chwi-';
+const ESKI_DEVRALMA_MS = 30000;      // eski sürüm: keepalive yoksa başka adresten devralma için gereken sessizlik
+const IMZALI_KURULUM_MAKS = 200000;
 const UYGULAMALAR = ['dcb', 'dv'];
 /*
  * ACİL ANONS İSTASYONU (dvpx-anons, AFAD deprem anonsu): isteğe bağlı üçüncü kimlik "anons".
@@ -208,7 +212,9 @@ function okuAyar(cfg, log) {
     tlsCtx: null,
     webSync: null,
     appKeys: {},
-    legacy: c.legacy !== false,
+    // Eski sürüm geçişi YALNIZ açıkça istenirse açılır (cb.legacy: true ya da cb.legacyUntil).
+    // Varsayılan kapalı: belgelenen kurulum ortak parolayla kimseyi kabul etmez.
+    legacy: c.legacy === true || (c.legacy !== false && c.legacyUntil !== undefined && c.legacyUntil !== null),
     legacyUntil: null,
     anonsAdlari: new Set(),
   };
@@ -428,6 +434,8 @@ class CbAraci {
     this.istemciler = new Set();
     /** clientId -> istemci (aynı kimlikle yeni bağlantı eskisini düşürür) */
     this.kimlikler = new Map();
+    /** İmzalı uygulamayla bağlanmış kurulum kimlikleri: eski sürüm (ortak parola) bunları kullanamaz. */
+    this.imzaliKurulumlar = new Set();
     /** konu -> { yuk: Buffer, qos, ts } */
     this.tutulan = new Map();
     this.sonrakiId = 1;
@@ -1274,18 +1282,46 @@ class CbAraci {
       if (Date.now() >= kesikBitis) { this.web.kesilen.delete(c.iid); }
     }
 
-    // Aynı kimlik zaten bağlıysa eskisi düşürülür (vasiyeti yayınlanır).
-    // Doğrulanmış yöneticinin kimliği ise yöneticinin kendi anahtarı olmadan devralınamaz.
+    // Eski sürüm (ortak parola, kimliğini kanıtlayamaz) imzalı uygulamayla görülmüş bir kurulumu kullanamaz:
+    // bağlı olsun olmasın, o istasyonun adına konuşamaz / onu düşüremez.
+    if (c.eski && c.iid && this.imzaliKurulumlar.has(c.iid)) {
+      this.log.warn(`CB: eski surum imzali kurulum kimligini kullanamaz ${kimlik.s} (${c.ip})`);
+      return this.connack(c, 2, true);
+    }
+    // Aynı kimlik zaten bağlıysa eskisi düşürülür (vasiyeti yayınlanır) — yalnız yeni bağlantı o kimliğin
+    // sahibi olabilecekse:
+    //  • Doğrulanmış yöneticinin kimliği yöneticinin kendi anahtarı olmadan devralınamaz.
+    //  • İmzalı uygulama (Digi CB / Digi Voice) imzasıyla kimliğini kanıtlar: devralır (ağ değişince yeniden bağlanma).
+    //  • Eski sürüm imzalı bağlantıyı hiç devralamaz; eski sürümü yalnız aynı adresten ya da eski bağlantı
+    //    bir keepalive süresi sessiz kaldıysa (kopmuş soket) devralır. Reddedilen istemci yeniden dener.
     const eski = this.kimlikler.get(kimlik.s);
     if (eski && eski !== c && (this.yonetici(eski) || this.moderator(eski)) && eski.yoneticiHash !== yoneticiHash) {
       this.log.warn(`CB: yonetici kimligi devralma denemesi reddedildi ${kimlik.s} (${c.ip})`);
       return this.connack(c, 2, true);
+    }
+    if (eski && eski !== c && !eski.kapali && c.eski) {
+      if (!eski.eski) {
+        this.log.warn(`CB: eski surum imzali baglantiyi devralamaz ${kimlik.s} (${c.ip})`);
+        return this.connack(c, 2, true);
+      }
+      const sessiz = Date.now() - eski.gorulen;
+      const esik = eski.anahtar > 0 ? eski.anahtar * 1000 : ESKI_DEVRALMA_MS;
+      if (eski.ip !== c.ip && sessiz < esik) {
+        this.log.warn(`CB: kimlik baska adreste etkin, devralma reddedildi ${kimlik.s} (${c.ip})`);
+        return this.connack(c, 3, true);
+      }
     }
     if (eski && eski !== c) {
       this.log.info(`CB: ayni kimlik yeniden baglandi, eski dusuruluyor / duplicate clientId: ${kimlik.s}`);
       this.kapat(eski, 'ayni-kimlik', true);
     }
 
+    if (!c.eski && c.iid && (c.app === 'dcb' || c.app === 'dv')) {
+      if (this.imzaliKurulumlar.size >= IMZALI_KURULUM_MAKS) {
+        this.imzaliKurulumlar.delete(this.imzaliKurulumlar.values().next().value);
+      }
+      this.imzaliKurulumlar.add(c.iid);
+    }
     c.baglandi = true;
     c.kimlik = kimlik.s;
     c.anahtar = surVal;
@@ -1873,6 +1909,9 @@ function cbBaslat({ tcp, cfg, log: ham }) {
   }
   const gecis = !ayar.legacy ? 'kapali' : (ayar.legacyUntil === null ? 'acik (sure yok)' : `acik, bitis ${new Date(ayar.legacyUntil).toISOString()}`);
   log.info(`CB: uygulama kimligi ${anahtarlar.join(',') || 'yok'}; eski surum gecisi ${gecis}`);
+  if (ayar.legacy && ayar.legacyUntil === null) {
+    log.warn('CB: eski surum gecisi suresiz acik (cb.legacy=true): ortak parola kimligi kanitlamaz, cb.legacyUntil onerilir');
+  }
   log.info(`CB aracisi hazir: ayni port (TCP), kullanici "${ayar.user}", `
     + `en fazla ${ayar.maxClients} istemci, TLS ${ayar.tlsCtx ? 'acik' : 'kapali'}`);
   return araci;
