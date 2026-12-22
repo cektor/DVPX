@@ -25,7 +25,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
-const { cbBaslat } = require('../src/cb-broker');
+const { cbBaslat, _sinama } = require('../src/cb-broker');
 
 /* ── Küçük MQTT / WebSocket istemcisi (yalnızca test) ─────────────────────── */
 
@@ -1266,6 +1266,117 @@ async function main() {
 
   await sina('eski surum gecisi suresiz aciksa baslangicta uyarilir', async () => {
     if (!D.log.kayit.warn.some((m) => m.includes('suresiz acik'))) { throw new Error('uyari yok'); }
+  });
+
+  /* ── Abone dizini, kişiye özel konular, sınırlar ───────────────────────── */
+
+  await sina('abone dizini: aday filtreler tek tek eslestirmeyle ayni sonucu verir', async () => {
+    const sev = ['digicbserver', 'a', 'p', '19', 'x1', '+', '#'];
+    let rnd = 12345;
+    const r = (n) => { rnd = (rnd * 1103515245 + 12345) & 0x7fffffff; return rnd % n; };
+    for (let i = 0; i < 20000; i += 1) {
+      const konu = Array.from({ length: 1 + r(5) }, () => sev[r(5)]).join('/');
+      const fp = Array.from({ length: 1 + r(5) }, () => sev[r(6)]);
+      if (r(3) === 0) { fp.push('#'); }
+      const f = fp.join('/');
+      const beklenen = _sinama.eslesir(f, konu);
+      const gelen = _sinama.konuAdaylari(konu).includes(f);
+      if (beklenen !== gelen) { throw new Error(`filtre ${f} konu ${konu}: eslesir ${beklenen}, dizin ${gelen}`); }
+    }
+    if (_sinama.konuAdaylari('a/b/c/d/e/f/g') !== null) { throw new Error('derin konu yavas yola dusmedi'); }
+  });
+
+  await sina('vasiyet yonetim / baskasinin konusuna birakilamaz: hedef kesilmez, sahte presence yayilmaz', async () => {
+    const kurban = await istemci(D.port);
+    esit(await mqttBaglan(kurban, yeniKimlik('dcb', 'vaskurban01', ANAHTAR_DCB)), 0, 'kurban rc');
+    kurban.mqtt(abonePaketi(1, [['digicbserver/x/vaskurban01', 0], ['digicbserver/p/+', 1]]));
+    await kurban.bekle((e) => e.t === 'SUBACK', 2000);
+    for (const [iid, konu] of [['vassaldir01', 'digicbserver/x/vaskurban01'], ['vassaldir02', 'digicbserver/p/vaskurban01'],
+      ['vassaldir03', 'digicbserver/e/vaskurban01/vassaldir03']]) {
+      const s = await istemci(D.port);
+      esit(await mqttBaglan(s, { ...yeniKimlik('dcb', iid, ANAHTAR_DCB),
+        vasiyet: { konu, yuk: Buffer.from('k'), qos: 0, tut: true } }), 0, `saldirgan rc (${konu})`);
+      s.soket.destroy();
+    }
+    await bekle(400);
+    const gelen = kurban.kuyruk.filter((e) => e.t === 'PUBLISH' && /vaskurban01/.test(e.konu));
+    if (gelen.length) { throw new Error(`kurbana vasiyet ulasti: ${gelen.map((e) => e.konu).join(',')}`); }
+    if (!sunucudaki(D, 'vaskurban01')) { throw new Error('kurban dusuruldu'); }
+    // Kendi presence konusuna vasiyet çalışmaya devam eder
+    const d = await istemci(D.port);
+    esit(await mqttBaglan(d, { ...yeniKimlik('dcb', 'vasduzgun01', ANAHTAR_DCB),
+      vasiyet: { konu: 'digicbserver/p/vasduzgun01', yuk: Buffer.alloc(0), qos: 1, tut: true } }), 0, 'duzgun rc');
+    d.soket.destroy();
+    await kurban.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/p/vasduzgun01', 2000);
+    kurban.kapat();
+  });
+
+  await sina('etkilesim yalniz hedefe gider; joker abone baskasinin etkilesimini goremez', async () => {
+    const hedef = await istemci(D.port);
+    esit(await mqttBaglan(hedef, yeniKimlik('dcb', 'etkhedef001', ANAHTAR_DCB)), 0, 'hedef rc');
+    hedef.mqtt(abonePaketi(1, [['digicbserver/e/etkhedef001/+', 0]]));
+    await hedef.bekle((e) => e.t === 'SUBACK', 2000);
+    const meraklı = await istemci(D.port);
+    esit(await mqttBaglan(meraklı, yeniKimlik('dcb', 'etkmerakli1', ANAHTAR_DCB)), 0, 'merakli rc');
+    meraklı.mqtt(abonePaketi(1, [['#', 0], ['digicbserver/e/+/+', 0], ['digicbserver/e/etkhedef001/+', 0]]));
+    await meraklı.bekle((e) => e.t === 'SUBACK', 2000);
+    const g = await istemci(D.port);
+    esit(await mqttBaglan(g, yeniKimlik('dcb', 'etkgonderen', ANAHTAR_DCB)), 0, 'gonderen rc');
+    g.mqtt(yayinPaketi('digicbserver/e/etkhedef001/etkgonderen', '{"t":"s"}', 0, false));
+    await hedef.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/e/etkhedef001/etkgonderen', 2000);
+    await bekle(200);
+    if (meraklı.kuyruk.some((e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/e/'))) { throw new Error('joker abone etkilesimi gordu'); }
+    hedef.kapat(); meraklı.kapat(); g.kapat();
+  });
+
+  await sina('tutma: yalniz presence / yol durumu ve kucuk yuk tutulur, digerleri tutulmadan dagitilir', async () => {
+    const y = await istemci(D.port);
+    esit(await mqttBaglan(y, yeniKimlik('dcb', 'tutyayinci1', ANAHTAR_DCB)), 0, 'rc');
+    y.mqtt(yayinPaketi('digicbserver/zz/tutyayinci1', 'X', 1, true, 2));
+    y.mqtt(yayinPaketi('digicbserver/p/tutyayinci1', JSON.stringify({ ch: 3, name: 'BUYUK', dolgu: 'x'.repeat(9000) }), 1, true, 3));
+    y.mqtt(yayinPaketi('digicbserver/y/tutdeneme1', '{"d":1}', 1, true, 4));
+    await y.bekle((e) => e.t === 'PUBACK' && e.pid === 4, 2000);
+    const t = D.araci.tutulan;
+    if (t.has('digicbserver/zz/tutyayinci1')) { throw new Error('kapsam disi konu tutuldu'); }
+    if (t.has('digicbserver/p/tutyayinci1')) { throw new Error('buyuk yuk tutuldu'); }
+    if (!t.has('digicbserver/y/tutdeneme1')) { throw new Error('yol durumu tutulmadi'); }
+    y.mqtt(yayinPaketi('digicbserver/y/tutdeneme1', '', 1, true, 5));
+    await y.bekle((e) => e.t === 'PUBACK' && e.pid === 5, 2000);
+    y.kapat();
+  });
+
+  await sina('adres siniri: bir adresten cb.maxPerIp fazlasi reddedilir, ayrilinca yer acilir; okumayan istemci dusurulur', async () => {
+    const S = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB }, maxPerIp: 3 } }, 'S');
+    const sahte = (ip) => {
+      const o = { remoteAddress: ip, yazilan: [], bitti: null, writableLength: 0, readableFlowing: true,
+        on() {}, once() {}, setNoDelay() {}, resume() {}, destroy() {},
+        write(d) { o.yazilan.push(d); return true; }, end(d) { o.bitti = d ? String(d) : ''; } };
+      return o;
+    };
+    const kabul = [];
+    for (let i = 0; i < 3; i += 1) { const s = sahte('203.0.113.50'); S.araci.kabulEt(s, Buffer.alloc(0)); kabul.push(s); }
+    if (kabul.some((s) => s.bitti !== null)) { throw new Error('sinir altinda reddedildi'); }
+    const fazla = sahte('203.0.113.50');
+    S.araci.kabulEt(fazla, Buffer.alloc(0));
+    if (!/^HTTP\/1\.1 503/.test(fazla.bitti || '')) { throw new Error('sinir ustu kabul edildi'); }
+    const baska = sahte('203.0.113.51');
+    S.araci.kabulEt(baska, Buffer.alloc(0));
+    if (baska.bitti !== null) { throw new Error('baska adres reddedildi'); }
+    const ilk = Array.from(S.araci.istemciler).find((c) => c.soket === kabul[0]);
+    S.araci.kapat(ilk, 'sinama', false);
+    const yeni = sahte('203.0.113.50');
+    S.araci.kabulEt(yeni, Buffer.alloc(0));
+    if (yeni.bitti !== null) { throw new Error('yer acildiktan sonra reddedildi'); }
+    // Yerel adres (anons, sınamalar) sınıra takılmaz
+    for (let i = 0; i < 6; i += 1) { const s = sahte('127.0.0.1'); S.araci.kabulEt(s, Buffer.alloc(0)); if (s.bitti !== null) { throw new Error('yerel adres reddedildi'); } }
+    // Okumayan istemci
+    const tikali = Array.from(S.araci.istemciler).find((c) => c.soket === baska);
+    baska.writableLength = 5 * 1024 * 1024;
+    S.araci.gonderSoket(tikali, Buffer.from('x'));
+    if (!tikali.kapali) { throw new Error('okumayan istemci dusurulmedi'); }
+    for (const c of Array.from(S.araci.istemciler)) { S.araci.kapat(c, 'sinama', false); }
+    if (S.araci.ipSayac.size !== 0) { throw new Error(`adres sayaci sizdi: ${S.araci.ipSayac.size}`); }
+    if (S.araci.aboneDizin.size !== 0) { throw new Error('abone dizini sizdi'); }
   });
 
   // Temizlik

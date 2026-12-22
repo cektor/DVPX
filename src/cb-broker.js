@@ -37,7 +37,12 @@
  *   • Yazma tamponu 256 KB'ı aşan istemciye giden digicbserver/a/ (ses) çerçeveleri
  *     atılır.
  *   • Tutulan (retained) mesajlar 15 dakika sonra kendiliğinden düşer
- *     (bayat presence). Toplam en fazla 10 000 kayıt.
+ *     (bayat presence). Toplam en fazla 10 000 kayıt; yalnız presence (p, q) ve yol durumu (y)
+ *     konuları, en çok 8 KB yük tutulur.
+ *   • Bir adresten en fazla cb.maxPerIp (100) bağlantı, 20 tamamlanmamış bağlantı (loopback hariç).
+ *   • Yazma tamponu 4 MB'ı aşan (okumayan) istemci düşürülür.
+ *   • Keepalive istemeyen (0) istemci 120 sn keepalive istemiş sayılır.
+ *   • Yayın, abone dizininden yalnız o konunun abonelerine dağıtılır (bağlı istemci sayısından bağımsız).
  *   • Keepalive: 1,5 × keepalive süresince hiçbir MQTT paketi gelmezse
  *     istemci "kopmuş" sayılır ve will yayınlanır.
  *
@@ -181,6 +186,15 @@ const ODA_KAPANIS_MS = 30000;        // özel oda: yönetici bu kadar bağlı ol
 const ODA_MAKS = 200;
 const ODA_UYE_MAKS = 50;
 const KIMLIK_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const IP_MAKS_VARSAYILAN = 100;       // cb.maxPerIp: bir adresten en çok bu kadar bağlantı (loopback hariç)
+const IP_BEKLEYEN_MAKS = 20;          // bir adresten henüz MQTT CONNECT'i tamamlamamış en çok bağlantı
+const ANAHTARSIZ_SURE_S = 120;        // keepalive=0 isteyen istemci için varsayılan sessizlik süresi (sn)
+const TUTMA_YUK_MAKS = 8 * 1024;      // tutulan (retained) mesaj en çok bu kadar bayt olabilir
+const TUTMA_KONU_RE = /^digicbserver\/[pqy]\//;   // yalnız presence (p, q) ve yol durumu (y) tutulur
+const TIKANMA_KES = 4 * 1024 * 1024;  // yazma tamponu bu kadar biriken (okumayan) istemci düşürülür
+const ADAY_SEVIYE_MAKS = 6;           // abone dizini: bundan derin konular tek tek eşleştirilir
+const ADAY_ONBELLEK_MAKS = 4096;
+const BOS_ALICI = new Map();
 
 const MQTT = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, SUBSCRIBE: 8, SUBACK: 9,
   UNSUBSCRIBE: 10, UNSUBACK: 11, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
@@ -209,6 +223,8 @@ function okuAyar(cfg, log) {
     password: String(c.password || VARSAYILAN_PAROLA),
     maxClients: Number.isFinite(Number(c.maxClients)) && Number(c.maxClients) > 0
       ? Math.floor(Number(c.maxClients)) : VARSAYILAN_MAKS_ISTEMCI,
+    maxPerIp: Number.isFinite(Number(c.maxPerIp)) && Number(c.maxPerIp) > 0
+      ? Math.floor(Number(c.maxPerIp)) : IP_MAKS_VARSAYILAN,
     tlsCtx: null,
     webSync: null,
     appKeys: {},
@@ -334,6 +350,28 @@ function eslesir(filtre, konu) {
   return f.length === t.length;
 }
 
+/**
+ * Bir konuyla eşleşebilecek TÜM filtreler (eslesir ile aynı kural): her seviye ya kendisi ya '+',
+ * ayrıca her önekten sonra '#'. Abone dizininde yalnız bunlara bakılır; böylece bir yayın bağlı
+ * istemci sayısından bağımsız olarak yalnız abonelerine dağıtılır. Çok derin konuda null (yavaş yol).
+ */
+function konuAdaylari(konu) {
+  const t = konu.split('/');
+  const L = t.length;
+  if (L > ADAY_SEVIYE_MAKS) { return null; }
+  const out = [];
+  for (let j = 0; j <= L; j += 1) {
+    const adet = 1 << j;
+    for (let m = 0; m < adet; m += 1) {
+      let on = '';
+      for (let i = 0; i < j; i += 1) { on += (i ? '/' : '') + (((m >> i) & 1) ? '+' : t[i]); }
+      out.push(j ? `${on}/#` : '#');
+      if (j === L) { out.push(on); }
+    }
+  }
+  return out;
+}
+
 /** Abonelik filtresi geçerli mi? (# yalnızca sonda, + tam seviye) */
 function filtreGecerli(f) {
   if (!f || f.length > 256) { return false; }
@@ -438,6 +476,13 @@ class CbAraci {
     this.imzaliKurulumlar = new Set();
     /** konu -> { yuk: Buffer, qos, ts } */
     this.tutulan = new Map();
+    /** Abone dizini: filtre -> Map(istemci -> verilen QoS). yay() yalnız eşleşebilecek filtrelere bakar. */
+    this.aboneDizin = new Map();
+    /** konu -> eşleşebilecek filtreler (konuAdaylari önbelleği) */
+    this.adayOnbellek = new Map();
+    /** adres -> { toplam, bekleyen }: adres başına bağlantı sınırı */
+    this.ipSayac = new Map();
+    this.ipLog = 0;
     this.sonrakiId = 1;
     this.supurTimer = null;
     this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0, susturDusen: 0 };
@@ -882,8 +927,25 @@ class CbAraci {
         soket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
         return;
       }
+      const ip = ipYaz(soket.remoteAddress);
+      const yerel = /^(127\.|::1$)/.test(ip);
+      const sy = this.ipSayac.get(ip) || { toplam: 0, bekleyen: 0 };
+      if (!yerel && (sy.toplam >= this.ayar.maxPerIp || sy.bekleyen >= IP_BEKLEYEN_MAKS)) {
+        const simdi = Date.now();
+        if (simdi - this.ipLog > 5000) {
+          this.ipLog = simdi;
+          this.log.warn(`CB: adres siniri asildi, baglanti reddedildi (${ip}, ${sy.toplam} bagli, ${sy.bekleyen} bekleyen)`);
+        }
+        soket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      sy.toplam += 1;
+      sy.bekleyen += 1;
+      this.ipSayac.set(ip, sy);
       const c = {
         id: this.sonrakiId++,
+        ipSayildi: true,
+        ipBekliyor: true,
         soket,
         kurulan: Date.now(),
         gorulen: Date.now(),
@@ -902,7 +964,7 @@ class CbAraci {
         yayinSayi: 0,
         dusen: 0,
         elZamanAsimi: null,
-        ip: ipYaz(soket.remoteAddress),
+        ip,
         iid: null,          // "digicbserver-<id>" istemci kimliğinden kurulum kimliği
         eski: false,        // geçiş: eski sürüm (eski parola + eski konu öneki)
         app: '',            // 'dcb' Digi CB, 'dv' Digi Voice, 'eski' eski sürüm
@@ -1103,6 +1165,12 @@ class CbAraci {
 
   gonderSoket(c, kare) {
     if (c.kapali) { return; }
+    // Okumayan istemcinin tamponu sınırsız büyümesin: sınırı aşan bağlantı düşürülür.
+    if (c.soket.writableLength > TIKANMA_KES) {
+      this.log.warn(`CB: istemci okumuyor, dusuruldu ${c.kimlik || c.id} (${c.ip})`);
+      this.kapat(c, 'tikanma', true);
+      return;
+    }
     try { c.soket.write(kare); } catch (err) { this.kapat(c, 'yazma-hatasi', true); }
   }
 
@@ -1265,6 +1333,15 @@ class CbAraci {
     if (vasiyet) {
       const vk = konuGecerli(vasiyet.konu) ? this.iceCevir(c, vasiyet.konu) : null;
       vasiyet = vk ? { ...vasiyet, konu: vk } : null;
+      // Vasiyet yönetim denetiminden geçmeden yayınlanır: yönetim / kişiye özel konulara ve başkasının
+      // konusuna vasiyet bırakılamaz (yoksa sıradan istemci "kes" komutunu vasiyetle gönderebilirdi).
+      if (vasiyet) {
+        const vs = konuSahibi(vasiyet.konu);
+        if (/^digicbserver\/(x|oz|e)\//.test(vasiyet.konu) || (vs && c.iid && vs.id !== c.iid)) {
+          this.log.warn(`CB: izinsiz vasiyet konusu yok sayildi ${kimlik.s} (${c.ip})`);
+          vasiyet = null;
+        }
+      }
     }
     c.yoneticiHash = yoneticiHash;
     // Engelli kurulum / IP bağlanamaz / blocked install or IP cannot connect
@@ -1326,6 +1403,7 @@ class CbAraci {
     c.kimlik = kimlik.s;
     c.anahtar = surVal;
     c.vasiyet = vasiyet;
+    this.ipBekleyenBitti(c);
     this.kimlikler.set(kimlik.s, c);
     if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
     this.connack(c, 0, false);
@@ -1557,8 +1635,65 @@ class CbAraci {
    * Bir yayını tutar (gerekirse) ve abonelere iletir.
    * qos: yayıncının QoS'u. Giden QoS daima 0'dır (bkz. başlık notu).
    */
+  /* ── Abone dizini ──────────────────────────────────────────────────── */
+
+  dizinEkle(c, filtre, qos) {
+    let m = this.aboneDizin.get(filtre);
+    if (!m) { m = new Map(); this.aboneDizin.set(filtre, m); }
+    m.set(c, qos);
+  }
+
+  dizinSil(c, filtre) {
+    const m = this.aboneDizin.get(filtre);
+    if (!m) { return; }
+    m.delete(c);
+    if (m.size === 0) { this.aboneDizin.delete(filtre); }
+  }
+
+  /** Konunun aboneleri: Map(istemci -> QoS). Yalnız eşleşebilecek filtrelere bakılır. */
+  alicilar(konu) {
+    let adaylar = this.adayOnbellek.get(konu);
+    if (adaylar === undefined) {
+      adaylar = konuAdaylari(konu);
+      if (this.adayOnbellek.size >= ADAY_ONBELLEK_MAKS) { this.adayOnbellek.clear(); }
+      this.adayOnbellek.set(konu, adaylar);
+    }
+    if (adaylar === null) {
+      // Çok derin konu (uygulamalar kullanmaz): tek tek eşleştir.
+      const hepsi = new Map();
+      for (const alici of this.istemciler) {
+        for (const [f, v] of alici.abonelikler) { if (eslesir(f, konu)) { hepsi.set(alici, v); break; } }
+      }
+      return hepsi;
+    }
+    let tek = null;
+    let birlesik = null;
+    for (const f of adaylar) {
+      const m = this.aboneDizin.get(f);
+      if (!m) { continue; }
+      if (tek === null) { tek = m; continue; }
+      if (birlesik === null) { birlesik = new Map(tek); }
+      for (const [c, q] of m) { if (!birlesik.has(c)) { birlesik.set(c, q); } }
+    }
+    return birlesik || tek || BOS_ALICI;
+  }
+
+  /** Adres sayacı: MQTT CONNECT tamamlandı (bekleyen değil artık). */
+  ipBekleyenBitti(c) {
+    if (!c.ipBekliyor) { return; }
+    c.ipBekliyor = false;
+    const sy = this.ipSayac.get(c.ip);
+    if (sy && sy.bekleyen > 0) { sy.bekleyen -= 1; }
+  }
+
   yay(konu, yuk, qos, tut, sahip = null, sahipYuk = null) {
     this.sayac.yayin += 1;
+    // Yönetici dürtmesi ve oda denetimi yalnız broker'ın kendisinden, doğrudan hedefe gider; asla dağıtılmaz.
+    if (konu.startsWith(`${ONEK}x/`) || konu.startsWith(`${ONEK}oz/`)) { return; }
+    // Etkileşim (digicbserver/e/<hedef>/<gönderen>) yalnız hedef kuruluma gider.
+    const ozelHedef = konu.startsWith(`${ONEK}e/`) ? (konu.split('/')[2] || '') : null;
+    // Yalnız presence ve yol durumu, yalnız küçük yük tutulur; diğerleri tutulmadan dağıtılır.
+    if (tut && yuk.length > 0 && (yuk.length > TUTMA_YUK_MAKS || !TUTMA_KONU_RE.test(konu))) { tut = false; }
 
     if (tut) {
       if (yuk.length === 0) {
@@ -1580,24 +1715,17 @@ class CbAraci {
     let eskiKare = null;   // geçiş: eski sürüme eski önekli kopya (gerekince bir kez kurulur)
     const oda = ozelOda(konu);
 
-    for (const alici of this.istemciler) {
+    for (const alici of this.alicilar(konu).keys()) {
       if (!alici.baglandi || alici.kapali) { continue; }
+      if (ozelHedef !== null && alici.iid !== ozelHedef) { continue; }
       if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
       // Susturulan yayıncının kendisi: aslını alır (sahipYuk) ya da yeniden yayında hiç almaz (zaten aslı onda)
       if (sahip !== null && alici === sahip) {
         if (sahipYuk === null) { continue; }
-        let en = -1;
-        for (const [f, v] of alici.abonelikler) { if (v > en && eslesir(f, konu)) { en = v; } }
-        if (en < 0) { continue; }
         const k = alici.eski ? this.disaCevir(alici, konu) : konu;
         this.gonderSoket(alici, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(k), sahipYuk]))));
         continue;
       }
-      let enYuksek = -1;
-      for (const [f, verilen] of alici.abonelikler) {
-        if (verilen > enYuksek && eslesir(f, konu)) { enYuksek = verilen; }
-      }
-      if (enYuksek < 0) { continue; }
       // Giden QoS = min(yayın, abonelik), ama 1 → 0 indirgenir.
       if (konu.startsWith(`${ONEK}a/`) && alici.soket.writableLength > TIKANMA_ESIGI) {
         alici.dusen += 1;
@@ -1642,6 +1770,7 @@ class CbAraci {
       }
       const verilen = Math.min(istenen, 1);
       c.abonelikler.set(icFiltre, verilen);
+      this.dizinEkle(c, icFiltre, verilen);
       kodlar.push(verilen);
       verilenler.push(icFiltre);
     }
@@ -1657,9 +1786,21 @@ class CbAraci {
   }
 
   tutulanlariGonder(c, filtre) {
-    this.tutulanSuprur(false);
-    for (const [konu, kayit] of this.tutulan) {
+    // Süresi dolanlar 1 sn'de bir supur() ile atılır; burada her abonelikte tüm tabloyu taramayız.
+    const joker = filtre.search(/[+#]/);
+    let aday;
+    if (joker < 0) {
+      // Jokersiz filtre: tek kayıt
+      const k = this.tutulan.get(filtre);
+      aday = k ? [[filtre, k]] : [];
+    } else {
+      aday = this.tutulan;
+    }
+    const onek = joker < 0 ? filtre : filtre.slice(0, joker);
+    const simdi = Date.now();
+    for (const [konu, kayit] of aday) {
       if (c.kapali) { return; }
+      if (!konu.startsWith(onek) || simdi - kayit.ts > TUTMA_TTL_MS) { continue; }
       if (!eslesir(filtre, konu)) { continue; }
       const oda = ozelOda(konu);
       if (oda !== null && !this.odaUyesi(c, oda)) { continue; }
@@ -1676,7 +1817,9 @@ class CbAraci {
     while (p < govde.length) {
       const f = dizgiOku(govde, p);
       p = f.p;
-      c.abonelikler.delete(this.iceFiltre(c, f.s) || f.s);
+      const ic = this.iceFiltre(c, f.s) || f.s;
+      c.abonelikler.delete(ic);
+      this.dizinSil(c, ic);
     }
     this.gonder(c, Buffer.from([0xb0, 0x02, pid >> 8, pid & 0xff]));
   }
@@ -1716,6 +1859,13 @@ class CbAraci {
     c.kapali = true;
     if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
     this.istemciler.delete(c);
+    for (const f of c.abonelikler.keys()) { this.dizinSil(c, f); }
+    this.ipBekleyenBitti(c);
+    if (c.ipSayildi) {
+      c.ipSayildi = false;
+      const sy = this.ipSayac.get(c.ip);
+      if (sy) { sy.toplam -= 1; if (sy.toplam <= 0) { this.ipSayac.delete(c.ip); } }
+    }
     if (c.kimlik && this.kimlikler.get(c.kimlik) === c) { this.kimlikler.delete(c.kimlik); }
     this.odaAyrildi(c);
 
@@ -1758,7 +1908,7 @@ class CbAraci {
       if (c.kapali) { continue; }
       if (c.baglandi && c.eski && !eskiIzin) {
         this.kapat(c, 'eski-surum-gecis-bitti', true);
-      } else if (c.baglandi && c.anahtar > 0 && simdi - c.gorulen > c.anahtar * 1500) {
+      } else if (c.baglandi && simdi - c.gorulen > (c.anahtar > 0 ? c.anahtar : ANAHTARSIZ_SURE_S) * 1500) {
         this.kapat(c, 'keepalive-zaman-asimi', true);
       } else if (!c.baglandi && simdi - c.kurulan > CONNECT_MS) {
         this.kapat(c, 'connect-zaman-asimi', false);
@@ -1917,4 +2067,4 @@ function cbBaslat({ tcp, cfg, log: ham }) {
   return araci;
 }
 
-module.exports = { cbBaslat };
+module.exports = { cbBaslat, _sinama: { eslesir, konuAdaylari } };
