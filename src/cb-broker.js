@@ -43,6 +43,10 @@
  *   • Yazma tamponu 4 MB'ı aşan (okumayan) istemci düşürülür.
  *   • Keepalive istemeyen (0) istemci 120 sn keepalive istemiş sayılır.
  *   • Yayın, abone dizininden yalnız o konunun abonelerine dağıtılır (bağlı istemci sayısından bağımsız).
+ *   • Seyrek presence: "digicbserver/k/1" konusuna abone olan istemciye broker aynı konudan {"ttl":900}
+ *     yanıtını verir ve o istemciye DEĞİŞMEYEN presence tazelemelerini iletmez (değişiklik, ayrılış ve
+ *     en geç 10 dakikada bir tam kopya gider). Abone olmayan istemciler her tazelemeyi eskisi gibi alır.
+ *     Bağlantısı kapanan istemcinin tutulan presence'ı vasiyeti olmasa da broker tarafından silinir.
  *   • Keepalive: 1,5 × keepalive süresince hiçbir MQTT paketi gelmezse
  *     istemci "kopmuş" sayılır ve will yayınlanır.
  *
@@ -195,6 +199,13 @@ const TIKANMA_KES = 4 * 1024 * 1024;  // yazma tamponu bu kadar biriken (okumaya
 const ADAY_SEVIYE_MAKS = 6;           // abone dizini: bundan derin konular tek tek eşleştirilir
 const ADAY_ONBELLEK_MAKS = 4096;
 const BOS_ALICI = new Map();
+// Seyrek presence (yetenek "digicbserver/k/1"): bunu bildiren istemciye DEĞİŞMEYEN presence tazelemesi
+// iletilmez; yalnız değişiklik, ayrılış ve en geç SEYREK_MS'de bir tam kopya gider. Bildirmeyen (eski)
+// istemciler her tazelemeyi eskisi gibi alır (istasyonu 90 sn'de düşürdükleri için).
+const SEYREK_FILTRE = 'digicbserver/k/1';
+const SEYREK_MS = 10 * 60 * 1000;
+const SEYREK_TTL_S = 900;             // yetenekli istemcinin kullanacağı istasyon zaman aşımı (sn)
+const SEYREK_KONUM = 0.003;           // ~300 m'den küçük konum oynaması değişiklik sayılmaz
 
 const MQTT = { CONNECT: 1, CONNACK: 2, PUBLISH: 3, PUBACK: 4, SUBSCRIBE: 8, SUBACK: 9,
   UNSUBSCRIBE: 10, UNSUBACK: 11, PINGREQ: 12, PINGRESP: 13, DISCONNECT: 14 };
@@ -372,6 +383,24 @@ function konuAdaylari(konu) {
   return out;
 }
 
+/** Presence'ın karşılaştırma imzası: konum dışındaki alanlar + konum (küçük oynama değişiklik sayılmaz). */
+function presenceImzasi(j) {
+  const lat = typeof j.lat === 'number' ? j.lat : null;
+  const lon = typeof j.lon === 'number' ? j.lon : null;
+  const k = { ...j };
+  delete k.lat;
+  delete k.lon;
+  return { govde: JSON.stringify(k), lat, lon };
+}
+
+function presenceAyni(a, b) {
+  if (!a || !b || a.govde !== b.govde) { return false; }
+  if ((a.lat === null) !== (b.lat === null) || (a.lon === null) !== (b.lon === null)) { return false; }
+  if (a.lat !== null && Math.abs(a.lat - b.lat) > SEYREK_KONUM) { return false; }
+  if (a.lon !== null && Math.abs(a.lon - b.lon) > SEYREK_KONUM) { return false; }
+  return true;
+}
+
 /** Abonelik filtresi geçerli mi? (# yalnızca sonda, + tam seviye) */
 function filtreGecerli(f) {
   if (!f || f.length > 256) { return false; }
@@ -485,7 +514,7 @@ class CbAraci {
     this.ipLog = 0;
     this.sonrakiId = 1;
     this.supurTimer = null;
-    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0, susturDusen: 0 };
+    this.sayac = { yayin: 0, hizDusen: 0, tikanmaDusen: 0, kilitDusen: 0, susturDusen: 0, seyrekAtlanan: 0 };
     /** kanal -> { c: kanalı tutan (konuşan) istemci, son: son ses çerçevesinin zamanı } */
     this.kanalKilidi = new Map();
     /** Özel odalar: oda (yöneticinin kurulum kimliği) -> { kanal, ad, davetli: Set, uyeler: Set, kapanis: zamanlayıcı } */
@@ -1437,6 +1466,8 @@ class CbAraci {
     c.yayinQos = qos;
     c.yayinTut = tut;
     c.yukYerine = null;
+    c.yayinTazeleme = false;
+    c.seyrekAday = null;
     if (icKonu !== null && this.yonetimIzni(c, icKonu, yuk)) {
       const simdi = Date.now();
       if (simdi - c.yayinPencere >= 1000) {
@@ -1449,12 +1480,16 @@ class CbAraci {
         this.sayac.hizDusen += 1;
       } else if (c.yukYerine) {
         // Susturulan: diğerlerine TX'siz presence, kendisine aslı
-        this.yay(icKonu, c.yukYerine, qos, tut, c, yuk);
+        this.yay(icKonu, c.yukYerine, qos, tut, c, yuk, c.yayinTazeleme);
+        if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       } else {
-        this.yay(icKonu, yuk, qos, tut);
+        this.yay(icKonu, yuk, qos, tut, null, null, c.yayinTazeleme);
+        if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       }
     }
     c.yukYerine = null;
+    c.yayinTazeleme = false;
+    c.seyrekAday = null;
     // Geçersiz/digicbserver dışı konular yok sayılır; QoS1 yine de onaylanır.
 
     if (qos === 1) {
@@ -1503,6 +1538,8 @@ class CbAraci {
       }
       return false;   // dürtme broker'da gönderildi; ayrıca iletilmez
     }
+    // Yetenek konusu (digicbserver/k/…) yalnız broker'dan istemciye gider.
+    if (konu.startsWith(`${ONEK}k/`)) { c.dusen += 1; return false; }
     // Özel oda denetimi: broker tüketir, hiçbir zaman iletilmez.
     if (konu.startsWith(`${ONEK}oz/`)) {
       this.odaDenetim(c, konu.slice(ONEK.length + 3), yuk);
@@ -1556,7 +1593,15 @@ class CbAraci {
           c.ustune = j.ovr === true;   // yönetici "Üstüne konuş" (yalnız doğrulanmış yöneticide etkili)
           if (typeof j.brk === 'number' && j.tx !== true) { c.breakZaman = Date.now(); }
           // Susturma: son presence saklanır (durum değişince yeniden yayınlanır); susturulanın TX'i diğerlerine gizlenir
-          if (s.tur === 'p') { c.sonPresence = { konu, yuk: Buffer.from(yuk), qos: c.yayinQos || 0, tut: c.yayinTut === true }; }
+          if (s.tur === 'p') {
+            c.sonPresence = { konu, yuk: Buffer.from(yuk), qos: c.yayinQos || 0, tut: c.yayinTut === true };
+            // Seyrek presence: son tam dağıtımla aynıysa ve süresi dolmadıysa bu yayın "tazeleme"dir.
+            const imza = presenceImzasi(j);
+            imza.zaman = Date.now();
+            c.seyrekAday = imza;
+            c.yayinTazeleme = c.yayinTut === true && presenceAyni(c.sonSeyrek, imza)
+              && imza.zaman - c.sonSeyrek.zaman < SEYREK_MS;
+          }
           if (this.susturuldu(c)) {
             const g = presenceGizle(yuk);
             if (g !== yuk) { c.yukYerine = g; }
@@ -1686,7 +1731,7 @@ class CbAraci {
     if (sy && sy.bekleyen > 0) { sy.bekleyen -= 1; }
   }
 
-  yay(konu, yuk, qos, tut, sahip = null, sahipYuk = null) {
+  yay(konu, yuk, qos, tut, sahip = null, sahipYuk = null, tazeleme = false) {
     this.sayac.yayin += 1;
     // Yönetici dürtmesi ve oda denetimi yalnız broker'ın kendisinden, doğrudan hedefe gider; asla dağıtılmaz.
     if (konu.startsWith(`${ONEK}x/`) || konu.startsWith(`${ONEK}oz/`)) { return; }
@@ -1718,6 +1763,7 @@ class CbAraci {
     for (const alici of this.alicilar(konu).keys()) {
       if (!alici.baglandi || alici.kapali) { continue; }
       if (ozelHedef !== null && alici.iid !== ozelHedef) { continue; }
+      if (tazeleme && alici.seyrek && alici !== sahip) { this.sayac.seyrekAtlanan += 1; continue; }
       if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
       // Susturulan yayıncının kendisi: aslını alır (sahipYuk) ya da yeniden yayında hiç almaz (zaten aslı onda)
       if (sahip !== null && alici === sahip) {
@@ -1750,6 +1796,7 @@ class CbAraci {
     let p = 2;
     const kodlar = [];
     const verilenler = [];
+    let seyrekIstendi = false;
 
     while (p < govde.length) {
       const f = dizgiOku(govde, p);
@@ -1771,6 +1818,7 @@ class CbAraci {
       const verilen = Math.min(istenen, 1);
       c.abonelikler.set(icFiltre, verilen);
       this.dizinEkle(c, icFiltre, verilen);
+      if (icFiltre === SEYREK_FILTRE) { seyrekIstendi = true; }
       kodlar.push(verilen);
       verilenler.push(icFiltre);
     }
@@ -1780,6 +1828,13 @@ class CbAraci {
     const ack = Buffer.concat([Buffer.from([0x90]), kalanUzunluk(2 + kodlar.length),
       Buffer.from([pid >> 8, pid & 0xff]), Buffer.from(kodlar)]);
     this.gonder(c, ack);
+
+    // Seyrek presence yeteneği: broker onaylar (istemci ancak bu onayı alınca uzun zaman aşımına geçer).
+    if (seyrekIstendi) {
+      c.seyrek = true;
+      const onay = Buffer.from(JSON.stringify({ ttl: SEYREK_TTL_S }), 'utf8');
+      this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(this.disaCevir(c, SEYREK_FILTRE)), onay]))));
+    }
 
     // SUBACK'ten sonra eşleşen tutulan mesajları gönder.
     for (const f of verilenler) { this.tutulanlariGonder(c, f); }
@@ -1820,6 +1875,7 @@ class CbAraci {
       const ic = this.iceFiltre(c, f.s) || f.s;
       c.abonelikler.delete(ic);
       this.dizinSil(c, ic);
+      if (ic === SEYREK_FILTRE) { c.seyrek = false; }
     }
     this.gonder(c, Buffer.from([0xb0, 0x02, pid >> 8, pid & 0xff]));
   }
@@ -1882,6 +1938,12 @@ class CbAraci {
         this.log.warn(`CB: vasiyet yayini basarisiz / will publish failed: ${err.message}`);
       }
     }
+    // Ayrılış garantisi: istemcinin tutulan presence'ı hâlâ duruyorsa (vasiyeti yoksa / silmediyse) broker siler.
+    // Seyrek presence alan istemciler ayrılışı tazeleme kesilmesinden değil bu boş kayıttan öğrenir.
+    if (c.baglandi && c.sonPresence && neden !== 'ayni-kimlik' && this.tutulan.has(c.sonPresence.konu)) {
+      try { this.yay(c.sonPresence.konu, Buffer.alloc(0), 1, true); } catch (err) { /* yok */ }
+    }
+    c.sonPresence = null;
 
     if (c.baglandi) {
       this.log.info(`CB: istemci ayrildi ${c.kimlik || c.id} (${neden}, dusen ${c.dusen})`);

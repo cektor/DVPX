@@ -1379,6 +1379,61 @@ async function main() {
     if (S.araci.aboneDizin.size !== 0) { throw new Error('abone dizini sizdi'); }
   });
 
+  await sina('seyrek presence: yetenekli istemci degismeyen tazelemeyi almaz, eski istemci alir; degisiklik, sure ve ayrilis ikisine de gider', async () => {
+    const yeniA = await istemci(D.port);
+    esit(await mqttBaglan(yeniA, yeniKimlik('dcb', 'seyrekyeni1', ANAHTAR_DCB)), 0, 'yetenekli rc');
+    yeniA.mqtt(abonePaketi(1, [['digicbserver/p/+', 1], ['digicbserver/k/1', 0]]));
+    const onay = await yeniA.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/k/1', 2000);
+    esit(JSON.parse(onay.yuk.toString()).ttl, 900, 'yetenek onayi ttl');
+    const eskiA = await istemci(D.port);
+    esit(await mqttBaglan(eskiA, yeniKimlik('dcb', 'seyrekeski1', ANAHTAR_DCB)), 0, 'eski rc');
+    eskiA.mqtt(abonePaketi(1, [['digicbserver/p/+', 1]]));
+    await eskiA.bekle((e) => e.t === 'SUBACK', 2000);
+    const y = await istemci(D.port);
+    esit(await mqttBaglan(y, yeniKimlik('dcb', 'seyrekyayin', ANAHTAR_DCB)), 0, 'yayinci rc');
+    const konu = 'digicbserver/p/seyrekyayin';
+    let pid = 10;
+    const yayinla = async (o) => {
+      pid += 1;
+      y.mqtt(yayinPaketi(konu, JSON.stringify(o), 1, true, pid));
+      await y.bekle((e) => e.t === 'PUBACK' && e.pid === pid, 2000);
+      await bekle(120);
+    };
+    const al = (c) => { const n = c.kuyruk.filter((e) => e.t === 'PUBLISH' && e.konu === konu); c.kuyruk = c.kuyruk.filter((e) => !(e.t === 'PUBLISH' && e.konu === konu)); return n; };
+    const p0 = { ch: 12, name: 'SEYREK', tx: false, lat: 41.0, lon: 29.0, app: 'dcb' };
+    await yayinla(p0);
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '1,1', 'ilk presence');
+    await yayinla(p0);
+    await yayinla({ ...p0, lat: 41.001, lon: 29.001 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '0,2', 'degismeyen tazeleme (kucuk konum oynamasi dahil)');
+    await yayinla({ ...p0, ch: 13 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '1,1', 'kanal degisti');
+    await yayinla({ ...p0, ch: 13, tx: true, txs: 123 });
+    await yayinla({ ...p0, ch: 13 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '2,2', 'tx acildi / kapandi');
+    await yayinla({ ...p0, ch: 13, lat: 41.2 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '1,1', 'konum belirgin degisti');
+    await yayinla({ ...p0, ch: 13, lat: 41.2 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '0,1', 'yine tazeleme');
+    sunucudaki(D, 'seyrekyayin').sonSeyrek.zaman -= 11 * 60 * 1000;
+    await yayinla({ ...p0, ch: 13, lat: 41.2 });
+    esit(`${al(yeniA).length},${al(eskiA).length}`, '1,1', '10 dk doldu: tam kopya');
+    // Yetenek konusuna istemci yayınlayamaz
+    y.mqtt(yayinPaketi('digicbserver/k/1', '{"ttl":1}', 0, false));
+    await bekle(150);
+    if (yeniA.kuyruk.some((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/k/1')) { throw new Error('yetenek konusuna yayin iletildi'); }
+    // Geç bağlanan yetenekli istemci tutulan tam kopyayı alır
+    const gec = await istemci(D.port);
+    esit(await mqttBaglan(gec, yeniKimlik('dcb', 'seyrekgec01', ANAHTAR_DCB)), 0, 'gec rc');
+    gec.mqtt(abonePaketi(1, [['digicbserver/k/1', 0], ['digicbserver/p/+', 1]]));
+    await gec.bekle((e) => e.t === 'PUBLISH' && e.konu === konu && e.yuk.length > 0, 2000);
+    // Vasiyetsiz kopma: broker presence'ı siler, herkese boş kayıt gider
+    y.soket.destroy();
+    for (const c of [yeniA, eskiA, gec]) { await c.bekle((e) => e.t === 'PUBLISH' && e.konu === konu && e.yuk.length === 0, 2000); }
+    if (D.araci.tutulan.has(konu)) { throw new Error('ayrilan istemcinin presence kaydi kaldi'); }
+    yeniA.kapat(); eskiA.kapat(); gec.kapat();
+  });
+
   // Temizlik
   for (const c of acik) { c.kapat(); }
   for (const srv of kaynaklar) { srv.close(); }
