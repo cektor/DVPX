@@ -1140,6 +1140,77 @@ async function main() {
     await taklit.bekle((e) => e.t === 'CLOSE', 3000);
   });
 
+  await sina('kanal kisitlamasi: TX/RX kapali kanal+mod, yonetici muaf, AFAD secenegi, k/2 listesi', async () => {
+    const ANAHTAR_ANONS = 'anons-test-anahtari-0123456789abcdef01234567';
+    const H = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV, anons: ANAHTAR_ANONS } } }, 'H');
+    const anahtar = 'ef'.repeat(32);
+    const yon = { ok: true, protected: ['ULAK'], admins: [{ h: crypto.createHash('sha256').update(anahtar).digest('hex'), nick: 'ULAK', id: 'kisitadmin1' }] };
+    H.araci.esitUygula(yon);
+    const baglan = async (app, iid, key, ek) => {
+      const c = await istemci(H.port);
+      const k = yeniKimlik(app, iid, key);
+      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
+      return c;
+    };
+    const abone = async (c, iid) => {
+      c.mqtt(abonePaketi(5, [['digicbserver/a/19/+', 0], ['digicbserver/a/9/+', 0], [`digicbserver/x/${iid}`, 0], ['digicbserver/k/2', 0]]));
+      await c.bekle((e) => e.t === 'SUBACK', 2000);
+    };
+    const kul = await baglan('dcb', 'kisitkul001', ANAHTAR_DCB);
+    const dv = await baglan('dv', 'kisitdv0001', ANAHTAR_DV);
+    const adm = await baglan('dcb', 'kisitadmin1', ANAHTAR_DCB, anahtar);
+    const anons = await baglan('anons', 'afadkisit01', ANAHTAR_ANONS);
+    const liste = (e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/k/2';
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/a/');
+    const durtme = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/x/');
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    // Paket: [tip, mod, …]; mod 0 = FM, 1 = AM
+    const pk = (mod, ad) => Buffer.concat([Buffer.from([1, mod]), Buffer.from(ad)]);
+    const adlar = (l) => l.map((e) => e.yuk.slice(2)).join(',');
+    await abone(kul, 'kisitkul001');
+    esit((await kul.bekle(liste, 2000)).yuk, '{"l":[]}', 'abonelikte bos liste');
+    await abone(dv, 'kisitdv0001');
+    await dv.bekle(liste, 2000);
+    await abone(adm, 'kisitadmin1');
+    adm.mqtt(yayinPaketi('digicbserver/p/kisitadmin1', JSON.stringify({ name: 'ULAK', ch: 19, tx: false }), 0, false, 0));
+    await bekleMs(80);
+
+    // 1) Kanal 19 FM TX'e kapalı: kullanıcının FM sesi atılır + 'u' dürtmesi; AM geçer; yönetici FM'de konuşur.
+    H.araci.esitUygula({ ...yon, chlocks: [[19, 0, 1], [9, 0, 1], [9, 1, 5], [99, 0, 1], [5, 7, 1], [6, 0, 4]] });
+    esit((await dv.bekle(liste, 2000)).yuk, '{"l":[[9,0,1],[9,1,5],[19,0,1]]}', 'liste dagitildi (gecersizler atildi)');
+    kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'fm-yasak'), 0, false, 0));
+    esit((await kul.bekle(durtme, 2000)).yuk, 'u', 'TX kapali: mandal dusurme durtmesi');
+    await bekleMs(700);
+    kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(1, 'am-serbest'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), 'am-serbest', 'yalniz kapali mod atilir');
+    await bekleMs(700);
+    adm.mqtt(yayinPaketi('digicbserver/a/19/kisitadmin1', pk(0, 'yonetici-fm'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), 'yonetici-fm', 'yonetici TX kapali kanalda konusur');
+    // 2) AFAD: kanal 9 FM (muaf değil) atılır, kanal 9 AM (muaf) geçer.
+    await bekleMs(700);
+    anons.mqtt(yayinPaketi('digicbserver/a/9/afadkisit01', pk(0, 'afad-yasak'), 0, false, 0));
+    anons.mqtt(yayinPaketi('digicbserver/a/9/afadkisit01', pk(1, 'afad-serbest'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), 'afad-serbest', 'AFAD secenegi');
+    // 3) Kanal 19 FM RX'e kapalı: kullanıcı konuşur, yalnız yönetici duyar. AFAD muafsa herkes duyar.
+    H.araci.esitUygula({ ...yon, chlocks: [[19, 0, 2], [9, 0, 6]] });
+    await dv.bekle(liste, 2000);
+    await bekleMs(700);
+    kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'rx-kapali'), 0, false, 0));
+    const [dvG, admG] = await Promise.all([dv.topla(ses, 300), adm.topla(ses, 300)]);
+    esit(adlar(dvG), '', 'RX kapali: kullanici duymaz');
+    esit(adlar(admG).split(',').pop(), 'rx-kapali', 'RX kapali: yonetici duyar');
+    anons.mqtt(yayinPaketi('digicbserver/a/9/afadkisit01', pk(0, 'afad-rx'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), 'afad-rx', 'RX kapali + AFAD muaf: herkes duyar');
+    // 4) Eski web (alan yok) listeyi korur; boş liste kaldırır.
+    H.araci.esitUygula({ ...yon });
+    esit(H.araci.web.kisit.size, 2, 'alan yoksa liste korunur');
+    H.araci.esitUygula({ ...yon, chlocks: [] });
+    esit((await dv.bekle(liste, 2000)).yuk, '{"l":[]}', 'kaldirildi');
+    await bekleMs(700);
+    kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'serbest'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), 'serbest', 'kaldirilinca ses gecer');
+  });
+
   await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {
     const c = await istemci(D.port);
     esit(await mqttBaglan(c, yeniKimlik('anons', 'afadanahtarsiz', 'yanlis-anahtar-0123456789abcdef0123456789')), 4, 'rc');
