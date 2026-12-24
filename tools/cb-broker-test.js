@@ -1211,6 +1211,71 @@ async function main() {
     esit(adlar(await dv.topla(ses, 300)), 'serbest', 'kaldirilinca ses gecer');
   });
 
+  await sina('kanal uyarisi: konusanlara elle/otomatik bildirim, bos kanal onerisi, n/ konusu korunur', async () => {
+    const H = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'U');
+    const anahtar = 'ab'.repeat(32);
+    const yon = { ok: true, protected: ['ULAK'], admins: [{ h: crypto.createHash('sha256').update(anahtar).digest('hex'), nick: 'ULAK', id: 'uyariadmin1' }] };
+    H.araci.esitUygula(yon);
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const baglan = async (app, iid, key, ad, ek, uyariAbone = true) => {
+      const c = await istemci(H.port);
+      const k = yeniKimlik(app, iid, key);
+      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
+      c.mqtt(abonePaketi(5, uyariAbone ? [['digicbserver/a/21/+', 0], [`digicbserver/n/${iid}`, 0], ['digicbserver/n/+', 0]]
+        : [['digicbserver/a/21/+', 0]]));
+      await c.bekle((e) => e.t === 'SUBACK', 2000);
+      c.mqtt(yayinPaketi(`digicbserver/p/${iid}`, JSON.stringify({ name: ad, ch: 21, md: 0, tx: false }), 0, false, 0));
+      return c;
+    };
+    const k1 = await baglan('dcb', 'uyarikul001', ANAHTAR_DCB, 'ALFA');
+    const k2 = await baglan('dcb', 'uyarikul002', ANAHTAR_DCB, 'BRAVO');
+    const k3 = await baglan('dcb', 'uyarikul003', ANAHTAR_DCB, 'CHARLIE');      // dinliyor, konuşmadı
+    const dv = await baglan('dv', 'uyaridv0001', ANAHTAR_DV, 'DELTA', null, false);   // n/ abonesi değil
+    const adm = await baglan('dcb', 'uyariadmin1', ANAHTAR_DCB, 'ULAK', anahtar);
+    await bekleMs(100);
+    const uyari = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/n/');
+    const pk = (mod, ad) => Buffer.concat([Buffer.from([1, mod]), Buffer.from(ad)]);
+    const konus = async (c, iid) => { c.mqtt(yayinPaketi(`digicbserver/a/21/${iid}`, pk(0, 'ses'), 0, false, 0)); await bekleMs(700); };
+    await konus(k1, 'uyarikul001');
+    await konus(k2, 'uyarikul002');
+    await konus(dv, 'uyaridv0001');
+    await konus(adm, 'uyariadmin1');
+    const ayar = { auto: 0, min: 5, special: [[21, 0, 'call'], [9, 0, 'emergency'], [99, 0, 'call'], [19, 1, 'x']], avoid: [22] };
+    // 1) Elle: yalnız konuşan abonelere; yönetici ve abone olmayan almaz; 22 (geçit) önerilmez → 20.
+    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0, by: 'app:ULAK' }, { ch: 30, md: 0 }] } });
+    esit(H.araci.web.uyari.ozel.size, 2, 'gecersiz ozel kanallar atildi');
+    const [g1, g2, g3, gd, ga] = await Promise.all([k1, k2, k3, dv, adm].map((c) => c.topla(uyari, 300)));
+    esit(g1.map((e) => `${e.konu} ${e.yuk}`).join('|'), 'digicbserver/n/uyarikul001 {"t":"call","ch":21,"md":0,"to":20}', 'konusan 1');
+    esit(g2.length, 1, 'konusan 2');
+    esit(g3.length + gd.length + ga.length, 0, 'dinleyen, Digi Voice ve yonetici almaz');
+    esit(JSON.stringify(H.araci.web.uyariTeslim), '[{"ch":21,"md":0,"t":"call","n":2,"to":20,"auto":0,"all":0,"by":"app:ULAK"}]', 'web bildirimi (ozel olmayan kanal atildi)');
+    // 2) 15 sn içinde ikinci istek atılır; istemci n/ konusuna yayınlayamaz.
+    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0 }] } });
+    k1.mqtt(yayinPaketi('digicbserver/n/uyarikul002', '{"t":"call","ch":21,"md":0}', 0, false, 0));
+    esit((await k2.topla(uyari, 300)).length, 0, 'tekrar ve sahte yayin iletilmez');
+    // 3) Herkese: o kanal + modda duran dinleyici de alır (yönetici yine almaz).
+    H.araci.konusma.get(21 * 8).elSon = 0;
+    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0, all: true }] } });
+    const [h3, ha, h1] = await Promise.all([k3.topla(uyari, 300), adm.topla(uyari, 300), k1.topla(uyari, 300)]);
+    esit(h3.length, 1, 'herkese: dinleyen alir');
+    esit(h1.length, 1, 'herkese: konusan da alir');
+    esit(ha.length, 0, 'herkese: yonetici almaz');
+    // 4) Otomatik: görüşme eşiği geçince bir kez; 10 dk dolmadan yinelenmez; kapalıyken hiç.
+    const e = H.araci.konusma.get(21 * 8);
+    e.son = Date.now();
+    e.bas = e.son - 6 * 60 * 1000;
+    H.araci.uyariSupur(Date.now());
+    esit((await k1.topla(uyari, 200)).length, 0, 'otomatik kapali');
+    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, auto: 1 } });
+    H.araci.uyariSupur(Date.now());
+    H.araci.uyariSupur(Date.now());
+    esit((await k1.topla(uyari, 300)).length, 1, 'otomatik: bir kez');
+    esit(H.araci.web.uyariTeslim.filter((x) => x.auto === 1).length, 1, 'otomatik web bildirimi');
+    // 5) Eski web (alan yok) ayarı korur.
+    H.araci.esitUygula({ ...yon });
+    esit(H.araci.web.uyari.oto, true, 'alan yoksa ayar korunur');
+  });
+
   await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {
     const c = await istemci(D.port);
     esit(await mqttBaglan(c, yeniKimlik('anons', 'afadanahtarsiz', 'yanlis-anahtar-0123456789abcdef0123456789')), 4, 'rc');
