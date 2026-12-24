@@ -578,6 +578,18 @@ async function main() {
     gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
     esit(gelen.join(','), 'a2-sira-bende', 'kanal devri');
 
+    // 3b) Kilit kanal + mod başına: FM'de (mod 0) konuşan AM'yi (mod 1) meşgul etmez; aynı modda eder.
+    await bekleMs(700);
+    const modlu = (mod, ad) => Buffer.concat([Buffer.from([1, mod]), Buffer.from(ad)]);
+    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', modlu(0, 'fm-a1'), 0, false, 0));
+    await bekleMs(40);
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', modlu(1, 'am-a2'), 0, false, 0));
+    await bekleMs(40);
+    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', modlu(0, 'fm-a2'), 0, false, 0));
+    gelen = (await d.topla(ses, 300)).map((e) => String(e.yuk).slice(2));
+    esit(gelen.join(','), 'fm-a1,am-a2', 'kilit mod basina');
+    await bekleMs(700);
+
     // 4) Konuşan koparsa kanal hemen boşalır.
     a2.kapat();
     await bekleMs(80);

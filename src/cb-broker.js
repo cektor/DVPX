@@ -1867,7 +1867,11 @@ class CbAraci {
       c.sonSes = simdi;
       return true;
     }
-    const k = this.kanalKilidi.get(kanal);
+    // Kilit kanal + mod başınadır: FM'de konuşan yalnız FM'i meşgul eder (başka moddaki istasyonu zaten duymayan,
+    // onun yüzünden "meşgul" de görmez). Mod paketin [1]. baytıdır (0 FM … 4 CW); özel odada ve tanınmayan
+    // yükte kilit eskisi gibi yalnız kanala (odaya) göredir.
+    const kilitAd = oda === null && yuk.length > 1 && yuk[1] <= 4 ? `${kanal}:${yuk[1]}` : kanal;
+    const k = this.kanalKilidi.get(kilitAd);
     if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS && c.app === ANONS_UYGULAMA
         && k.c.app !== ANONS_UYGULAMA) {
       // Acil anons: kanal anonsun olur, konuşan mandaldan düşer (deprem uyarısı beklemez).
@@ -1875,7 +1879,7 @@ class CbAraci {
       this.dusur(k.c);
       k.c.kesik = true;
       k.c.sonSes = simdi;
-      this.kanalKilidi.set(kanal, { c, son: simdi });
+      this.kanalKilidi.set(kilitAd, { c, son: simdi });
     } else if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
       if (c.ustune && this.ustuneYetkili(c, k.c)) {
         // Yönetici / `talkover` izinli moderatör "Üstüne konuş": kanal onun olur, konuşan mandaldan düşer.
@@ -1883,13 +1887,13 @@ class CbAraci {
         this.dusur(k.c);
         k.c.kesik = true;
         k.c.sonSes = simdi;
-        this.kanalKilidi.set(kanal, { c, son: simdi });
+        this.kanalKilidi.set(kilitAd, { c, son: simdi });
       } else if (simdi - c.breakZaman > BREAK_IZIN_MS) {
         c.dusen += 1;
         this.sayac.kilitDusen += 1;
         if (simdi - c.kilitLog > KILIT_LOG_MS) {
           c.kilitLog = simdi;
-          this.log.info(`CB: kanal mesgul, ses iletilmedi ${c.kimlik} (kanal ${kanal}, konusan ${k.c.kimlik})`);
+          this.log.info(`CB: kanal mesgul, ses iletilmedi ${c.kimlik} (kanal ${kilitAd}, konusan ${k.c.kimlik})`);
         }
         return false;
       }
@@ -1902,7 +1906,7 @@ class CbAraci {
           if (e.c.kapali || simdi - e.son > KANAL_SUSMA_MS) { this.kanalKilidi.delete(ad); }
         }
       }
-      if (k || this.kanalKilidi.size < KANAL_KILIDI_MAKS) { this.kanalKilidi.set(kanal, { c, son: simdi }); }
+      if (k || this.kanalKilidi.size < KANAL_KILIDI_MAKS) { this.kanalKilidi.set(kilitAd, { c, son: simdi }); }
     }
     c.sonSes = simdi;
     if (oda === null && yuk.length > 1) { this.konusmaKaydet(c, kanal, yuk[1], simdi); }
