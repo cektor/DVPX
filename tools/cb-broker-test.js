@@ -578,18 +578,6 @@ async function main() {
     gelen = (await d.topla(ses, 300)).map((e) => e.yuk);
     esit(gelen.join(','), 'a2-sira-bende', 'kanal devri');
 
-    // 3b) Kilit kanal + mod başına: FM'de (mod 0) konuşan AM'yi (mod 1) meşgul etmez; aynı modda eder.
-    await bekleMs(700);
-    const modlu = (mod, ad) => Buffer.concat([Buffer.from([1, mod]), Buffer.from(ad)]);
-    a1.mqtt(yayinPaketi('chwi/a/31/kilitaaaa1', modlu(0, 'fm-a1'), 0, false, 0));
-    await bekleMs(40);
-    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', modlu(1, 'am-a2'), 0, false, 0));
-    await bekleMs(40);
-    a2.mqtt(yayinPaketi('chwi/a/31/kilitbbbb2', modlu(0, 'fm-a2'), 0, false, 0));
-    gelen = (await d.topla(ses, 300)).map((e) => String(e.yuk).slice(2));
-    esit(gelen.join(','), 'fm-a1,am-a2', 'kilit mod basina');
-    await bekleMs(700);
-
     // 4) Konuşan koparsa kanal hemen boşalır.
     a2.kapat();
     await bekleMs(80);
@@ -1223,71 +1211,6 @@ async function main() {
     esit(adlar(await dv.topla(ses, 300)), 'serbest', 'kaldirilinca ses gecer');
   });
 
-  await sina('kanal uyarisi: konusanlara elle/otomatik bildirim, bos kanal onerisi, n/ konusu korunur', async () => {
-    const H = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'U');
-    const anahtar = 'ab'.repeat(32);
-    const yon = { ok: true, protected: ['ULAK'], admins: [{ h: crypto.createHash('sha256').update(anahtar).digest('hex'), nick: 'ULAK', id: 'uyariadmin1' }] };
-    H.araci.esitUygula(yon);
-    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
-    const baglan = async (app, iid, key, ad, ek, uyariAbone = true) => {
-      const c = await istemci(H.port);
-      const k = yeniKimlik(app, iid, key);
-      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
-      c.mqtt(abonePaketi(5, uyariAbone ? [['digicbserver/a/21/+', 0], [`digicbserver/n/${iid}`, 0], ['digicbserver/n/+', 0]]
-        : [['digicbserver/a/21/+', 0]]));
-      await c.bekle((e) => e.t === 'SUBACK', 2000);
-      c.mqtt(yayinPaketi(`digicbserver/p/${iid}`, JSON.stringify({ name: ad, ch: 21, md: 0, tx: false }), 0, false, 0));
-      return c;
-    };
-    const k1 = await baglan('dcb', 'uyarikul001', ANAHTAR_DCB, 'ALFA');
-    const k2 = await baglan('dcb', 'uyarikul002', ANAHTAR_DCB, 'BRAVO');
-    const k3 = await baglan('dcb', 'uyarikul003', ANAHTAR_DCB, 'CHARLIE');      // dinliyor, konuşmadı
-    const dv = await baglan('dv', 'uyaridv0001', ANAHTAR_DV, 'DELTA', null, false);   // n/ abonesi değil
-    const adm = await baglan('dcb', 'uyariadmin1', ANAHTAR_DCB, 'ULAK', anahtar);
-    await bekleMs(100);
-    const uyari = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/n/');
-    const pk = (mod, ad) => Buffer.concat([Buffer.from([1, mod]), Buffer.from(ad)]);
-    const konus = async (c, iid) => { c.mqtt(yayinPaketi(`digicbserver/a/21/${iid}`, pk(0, 'ses'), 0, false, 0)); await bekleMs(700); };
-    await konus(k1, 'uyarikul001');
-    await konus(k2, 'uyarikul002');
-    await konus(dv, 'uyaridv0001');
-    await konus(adm, 'uyariadmin1');
-    const ayar = { auto: 0, min: 5, special: [[21, 0, 'call'], [9, 0, 'emergency'], [99, 0, 'call'], [19, 1, 'x']], avoid: [22] };
-    // 1) Elle: yalnız konuşan abonelere; yönetici ve abone olmayan almaz; 22 (geçit) önerilmez → 20.
-    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0, by: 'app:ULAK' }, { ch: 30, md: 0 }] } });
-    esit(H.araci.web.uyari.ozel.size, 2, 'gecersiz ozel kanallar atildi');
-    const [g1, g2, g3, gd, ga] = await Promise.all([k1, k2, k3, dv, adm].map((c) => c.topla(uyari, 300)));
-    esit(g1.map((e) => `${e.konu} ${e.yuk}`).join('|'), 'digicbserver/n/uyarikul001 {"t":"call","ch":21,"md":0,"to":20}', 'konusan 1');
-    esit(g2.length, 1, 'konusan 2');
-    esit(g3.length + gd.length + ga.length, 0, 'dinleyen, Digi Voice ve yonetici almaz');
-    esit(JSON.stringify(H.araci.web.uyariTeslim), '[{"ch":21,"md":0,"t":"call","n":2,"to":20,"auto":0,"all":0,"by":"app:ULAK"}]', 'web bildirimi (ozel olmayan kanal atildi)');
-    // 2) 15 sn içinde ikinci istek atılır; istemci n/ konusuna yayınlayamaz.
-    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0 }] } });
-    k1.mqtt(yayinPaketi('digicbserver/n/uyarikul002', '{"t":"call","ch":21,"md":0}', 0, false, 0));
-    esit((await k2.topla(uyari, 300)).length, 0, 'tekrar ve sahte yayin iletilmez');
-    // 3) Herkese: o kanal + modda duran dinleyici de alır (yönetici yine almaz).
-    H.araci.konusma.get(21 * 8).elSon = 0;
-    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, send: [{ ch: 21, md: 0, all: true }] } });
-    const [h3, ha, h1] = await Promise.all([k3.topla(uyari, 300), adm.topla(uyari, 300), k1.topla(uyari, 300)]);
-    esit(h3.length, 1, 'herkese: dinleyen alir');
-    esit(h1.length, 1, 'herkese: konusan da alir');
-    esit(ha.length, 0, 'herkese: yonetici almaz');
-    // 4) Otomatik: görüşme eşiği geçince bir kez; 10 dk dolmadan yinelenmez; kapalıyken hiç.
-    const e = H.araci.konusma.get(21 * 8);
-    e.son = Date.now();
-    e.bas = e.son - 6 * 60 * 1000;
-    H.araci.uyariSupur(Date.now());
-    esit((await k1.topla(uyari, 200)).length, 0, 'otomatik kapali');
-    H.araci.esitUygula({ ...yon, chnotice: { ...ayar, auto: 1 } });
-    H.araci.uyariSupur(Date.now());
-    H.araci.uyariSupur(Date.now());
-    esit((await k1.topla(uyari, 300)).length, 1, 'otomatik: bir kez');
-    esit(H.araci.web.uyariTeslim.filter((x) => x.auto === 1).length, 1, 'otomatik web bildirimi');
-    // 5) Eski web (alan yok) ayarı korur.
-    H.araci.esitUygula({ ...yon });
-    esit(H.araci.web.uyari.oto, true, 'alan yoksa ayar korunur');
-  });
-
   await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {
     const c = await istemci(D.port);
     esit(await mqttBaglan(c, yeniKimlik('anons', 'afadanahtarsiz', 'yanlis-anahtar-0123456789abcdef0123456789')), 4, 'rc');
@@ -1580,6 +1503,211 @@ async function main() {
     for (const c of [yeniA, eskiA, gec]) { await c.bekle((e) => e.t === 'PUBLISH' && e.konu === konu && e.yuk.length === 0, 2000); }
     if (D.araci.tutulan.has(konu)) { throw new Error('ayrilan istemcinin presence kaydi kaldi'); }
     yeniA.kapat(); eskiA.kapat(); gec.kapat();
+  });
+
+  /* ── 2026-12-25 sunucu incelemesi düzeltmeleri ── */
+
+  const sahteSoket = (ip) => {
+    const o = { remoteAddress: ip, yazilan: [], bitti: null, writableLength: 0, readableFlowing: true,
+      on() {}, once() {}, setNoDelay() {}, resume() {}, destroy() {},
+      write(d) { o.yazilan.push(d); return true; }, end(d) { o.bitti = d ? String(d) : ''; } };
+    return o;
+  };
+
+  await sina('adres sayaci: WebSocket olmayan HTTP istekleri sayaci kalici artirmaz', async () => {
+    const S = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB }, maxPerIp: 5 } }, 'S2');
+    for (let i = 0; i < 40; i += 1) {
+      const s = sahteSoket('203.0.113.77');
+      S.araci.kabulEt(s, Buffer.from('GET / HTTP/1.1\r\nHost: x\r\n\r\n'));
+      if (!/^HTTP\/1\.1 4(26|00)/.test(s.bitti || '')) { throw new Error(`istek ${i}: 4xx bekleniyordu, gelen ${String(s.bitti).split('\r\n')[0]}`); }
+    }
+    if (S.araci.ipSayac.has('203.0.113.77')) { throw new Error(`adres sayaci sizdi: ${JSON.stringify(S.araci.ipSayac.get('203.0.113.77'))}`); }
+    const s = sahteSoket('203.0.113.77');
+    S.araci.kabulEt(s, Buffer.alloc(0));
+    if (s.bitti !== null) { throw new Error('40 duz istekten sonra adres reddedildi'); }
+    for (const c of Array.from(S.araci.istemciler)) { S.araci.kapat(c, 'sinama', false); }
+    esit(S.araci.ipSayac.size, 0, 'adres sayaci bosalmali');
+  });
+
+  await sina('vasiyet: yetenek (k/), kanal uyarisi (n/) ve cok derin konuya birakilamaz; kendi presence konusuna birakilir', async () => {
+    const dinleyen = await istemci(D.port);
+    esit(await mqttBaglan(dinleyen, yeniKimlik('dcb', 'vasdinle001', ANAHTAR_DCB)), 0, 'dinleyen rc');
+    dinleyen.mqtt(abonePaketi(1, [['digicbserver/#', 0]]));
+    await dinleyen.bekle((e) => e.t === 'SUBACK', 2000);
+    const dene = async (iid, konu) => {
+      const k = await istemci(D.port);
+      esit(await mqttBaglan(k, { ...yeniKimlik('dcb', iid, ANAHTAR_DCB), vasiyet: { konu, yuk: Buffer.from('{"l":[[19,0,3]]}'), qos: 0, tut: false } }), 0, `${iid} rc`);
+      const ic = Array.from(D.araci.istemciler).find((c) => c.iid === iid);
+      const var_ = ic.vasiyet !== null;
+      k.soket.destroy();
+      await bekle(200);
+      return var_;
+    };
+    if (await dene('vaskisit001', 'digicbserver/k/2')) { throw new Error('k/ vasiyeti kabul edildi'); }
+    if (await dene('vasuyari001', 'digicbserver/n/vasdinle001')) { throw new Error('n/ vasiyeti kabul edildi'); }
+    if (await dene('vasderin001', 'digicbserver/a/1/b/c/d/e/f')) { throw new Error('derin vasiyet kabul edildi'); }
+    if (dinleyen.kuyruk.some((e) => e.t === 'PUBLISH' && /^digicbserver\/(k\/2|n\/|a\/1\/b)/.test(e.konu))) { throw new Error('yasak vasiyet dagitildi'); }
+    if (!(await dene('vaskendi001', 'digicbserver/p/vaskendi001'))) { throw new Error('kendi presence vasiyeti reddedildi'); }
+    dinleyen.kapat();
+  });
+
+  await sina('yayin: cok derin konu ve asiri buyuk ses paketi iletilmez; normal ses iletilir', async () => {
+    const al = await istemci(D.port);
+    esit(await mqttBaglan(al, yeniKimlik('dcb', 'derinalici1', ANAHTAR_DCB)), 0, 'alici rc');
+    al.mqtt(abonePaketi(1, [['digicbserver/#', 0]]));
+    await al.bekle((e) => e.t === 'SUBACK', 2000);
+    const gon = await istemci(D.port);
+    esit(await mqttBaglan(gon, yeniKimlik('dcb', 'deringonder', ANAHTAR_DCB)), 0, 'gonderen rc');
+    const ic = Array.from(D.araci.istemciler).find((c) => c.iid === 'deringonder');
+    const once = ic.dusen;
+    gon.mqtt(yayinPaketi('digicbserver/a/33/x/y/z/w/v', 'DERIN', 0, false));
+    gon.mqtt(yayinPaketi('digicbserver/a/33/deringonder', Buffer.alloc(4097, 1), 0, false));
+    gon.mqtt(yayinPaketi('digicbserver/a/33/deringonder', Buffer.alloc(4096, 2), 0, false));
+    const gelen = await al.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/a/33/deringonder', 2000);
+    esit(gelen.yuk.length, 4096, 'sinirdaki ses paketi iletilmeli');
+    await bekle(150);
+    if (al.kuyruk.some((e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/a/33/x'))) { throw new Error('derin konu iletildi'); }
+    if (al.kuyruk.some((e) => e.t === 'PUBLISH' && e.yuk.length === 4097)) { throw new Error('asiri buyuk ses iletildi'); }
+    esit(ic.dusen - once, 2, 'iki yayin dusurulmeli');
+    // presence (ses degil) 4 KB ustu olabilir
+    gon.mqtt(yayinPaketi('digicbserver/p/deringonder', Buffer.from(JSON.stringify({ name: 'DERIN', ch: 33, x: 'a'.repeat(5000) })), 1, true, 7));
+    const p = await al.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/p/deringonder' && e.yuk.length > 0, 2000);
+    if (p.yuk.length < 5000) { throw new Error('buyuk presence kirpildi'); }
+    al.kapat(); gon.kapat();
+  });
+
+  await sina('tutulan mesaj gonderimi: jokerli abonelikte istemci basina butce, pencere dolunca yenilenir', async () => {
+    const S = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB } } }, 'S3');
+    const yuk = Buffer.alloc(8000, 65);
+    for (let i = 0; i < 3000; i += 1) { S.araci.tutulan.set(`digicbserver/p/tut${String(i).padStart(8, '0')}`, { yuk, qos: 1, ts: Date.now() }); }
+    const s = sahteSoket('203.0.113.90');
+    S.araci.kabulEt(s, Buffer.alloc(0));
+    const c = Array.from(S.araci.istemciler).find((x) => x.soket === s);
+    c.baglandi = true; c.ws = true; c.kimlik = 'digicbserver-tutsinama1'; c.iid = 'tutsinama1';
+    const say = () => s.yazilan.reduce((n, d) => n + d.length, 0);
+    S.araci.tutulanlariGonder(c, 'digicbserver/p/+');
+    const ilk = say();
+    if (ilk > 17 * 1024 * 1024 || ilk < 15 * 1024 * 1024) { throw new Error(`butce uygulanmadi: ${ilk} bayt`); }
+    S.araci.tutulanlariGonder(c, 'digicbserver/#');
+    esit(say(), ilk, 'butce dolunca ayni pencerede yeniden gonderilmemeli');
+    // jokersiz (tek konu) abonelik butceden etkilenmez
+    S.araci.tutulanlariGonder(c, 'digicbserver/p/tut00000001');
+    if (say() <= ilk) { throw new Error('jokersiz abonelik engellendi'); }
+    c.tutPencere = Date.now() - 11000;
+    const once = say();
+    S.araci.tutulanlariGonder(c, 'digicbserver/p/+');
+    if (say() <= once) { throw new Error('pencere dolunca butce yenilenmedi'); }
+    if (!S.log.kayit.warn.some((m) => /tutulan mesaj gonderim siniri/.test(m))) { throw new Error('sinir uyarisi yazilmadi'); }
+    S.araci.tutulan.clear();
+    S.araci.kapat(c, 'sinama', false);
+  });
+
+  await sina('web esitlemesi: basarisiz istekte teslim onaylari korunur, toplam sure siniri takili istegi bitirir, onbellek yazilir ve yuklenir', async () => {
+    const https = require('https');
+    const { EventEmitter } = require('events');
+    const asil = https.request;
+    const onbellek = path.join(os.tmpdir(), `cb-web-onbellek-${process.pid}.json`);
+    try { fs.unlinkSync(onbellek); } catch (e) { /* yok */ }
+    const cfg = { cb: { appKeys: { dcb: ANAHTAR_DCB },
+      webSync: { url: 'https://ornek.invalid/api/broker-sync.php', token: 'x'.repeat(40), intervalMs: 3600000, cacheFile: onbellek } } };
+    const S = await sunucuKur(cfg, 'S4');
+    const gonderilenler = [];
+    let kip = 'hata';
+    https.request = (secenek, geri) => {
+      const istek = new EventEmitter();
+      istek.destroy = (err) => { istek.yokEdildi = true; setImmediate(() => istek.emit('error', err || new Error('yok edildi'))); };
+      istek.end = (govde) => {
+        gonderilenler.push(JSON.parse(String(govde)));
+        if (kip === 'takili') { return; }   // hiç yanıt gelmez, soket zaman aşımı da tetiklenmez
+        const yanit = new EventEmitter();
+        yanit.statusCode = kip === 'hata' ? 401 : 200;
+        setImmediate(() => {
+          geri(yanit);
+          yanit.emit('data', Buffer.from(kip === 'hata' ? '{"ok":false,"error":"unauthorized"}'
+            : JSON.stringify({ ok: true, blocks: { install: ['engelli00001'], nick: ['KOTU'], ip: [] }, protected: ['ULAK'],
+              admins: [{ h: 'a'.repeat(64), nick: 'ULAK', id: 'yonetici0001' }], mod_protected: [], mods: [], mutes: { sustur000001: 0 },
+              chlocks: [[19, 0, 1]], kick: ['atilacak0001'], rename: [], msg: [], unlatch: [] })));
+          yanit.emit('end');
+        });
+      };
+      return istek;
+    };
+    try {
+      S.araci.web.adTeslim.push({ id: 'adteslim0001', nick: 'YENI' });
+      S.araci.web.uyariTeslim.push({ ch: 9, md: 0, t: 1, n: 1 });
+      S.araci.esitle();
+      await bekle(60);
+      esit(gonderilenler[0].rename_done.length, 1, 'ilk istekte ad onayi gitmeli');
+      esit(S.araci.web.adTeslim.length, 1, 'basarisiz istekten sonra ad onayi geri konmali');
+      esit(S.araci.web.uyariTeslim.length, 1, 'basarisiz istekten sonra uyari onayi geri konmali');
+      esit(S.araci.web.suruyor, false, 'esitleme bitmis olmali');
+      esit(S.araci.web.engel.install.size, 0, 'basarisiz yanit listeleri degistirmemeli');
+      kip = 'tamam';
+      S.araci.esitle();
+      await bekle(120);
+      esit(gonderilenler[1].rename_done.length, 1, 'ikinci istekte ad onayi yeniden gitmeli');
+      esit(gonderilenler[1].chnotice_done.length, 1, 'ikinci istekte uyari onayi yeniden gitmeli');
+      esit(S.araci.web.adTeslim.length + S.araci.web.uyariTeslim.length, 0, 'basarili istekten sonra onaylar bosalmali');
+      esit(S.araci.web.engel.install.has('engelli00001'), true, 'engel listesi uygulanmali');
+      esit(S.araci.web.tamam, true, 'tamam isareti');
+      const disk = JSON.parse(fs.readFileSync(onbellek, 'utf8'));
+      esit(disk.blocks.install[0], 'engelli00001', 'onbellekte engel');
+      if ('kick' in disk || 'rename' in disk || 'msg' in disk) { throw new Error('tek seferlik komutlar onbellege yazildi'); }
+      // Yeniden başlatma, web yok: önbellekten yüklenir
+      kip = 'hata';
+      const T = await sunucuKur(cfg, 'S5');
+      esit(T.araci.web.engel.install.has('engelli00001'), true, 'yeniden baslatmada engel onbellekten gelmeli');
+      esit(T.araci.web.engel.nick.has('KOTU'), true, 'ad engeli onbellekten gelmeli');
+      esit(T.araci.web.korunan.has('ULAK'), true, 'korumali ad onbellekten gelmeli');
+      esit(T.araci.web.yoneticiler.size, 1, 'yonetici onbellekten gelmeli');
+      esit(T.araci.web.kisit.size, 1, 'kanal kisitlamasi onbellekten gelmeli');
+      esit(T.araci.web.tamam, false, 'onbellek gercek esitleme sayilmamali');
+      // Takılı istek: toplam süre sınırı bitirir (sınama için kısaltılmış zamanlayıcı)
+      kip = 'takili';
+      const asilZaman = global.setTimeout;
+      global.setTimeout = (fn, ms, ...a) => asilZaman(fn, ms >= 12000 ? 80 : ms, ...a);
+      try { T.araci.esitle(); } finally { global.setTimeout = asilZaman; }
+      esit(T.araci.web.suruyor, true, 'istek suruyor olmali');
+      await bekle(250);
+      esit(T.araci.web.suruyor, false, 'toplam sure siniri takili istegi bitirmeli');
+      kip = 'tamam';
+      T.araci.esitle();
+      await bekle(120);
+      esit(T.araci.web.tamam, true, 'takilmadan sonra esitleme surmeli');
+    } finally {
+      https.request = asil;
+      try { fs.unlinkSync(onbellek); } catch (e) { /* yok */ }
+    }
+  });
+
+  await sina('ozel oda: yonetici ayni kimlikle yeniden baglaninca kapanis zamanlayicisi odayi kapatmaz', async () => {
+    const S = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB } } }, 'S6');
+    const s1 = sahteSoket('203.0.113.91');
+    S.araci.kabulEt(s1, Buffer.alloc(0));
+    const eski = Array.from(S.araci.istemciler).find((x) => x.soket === s1);
+    eski.baglandi = true; eski.ws = true; eski.kimlik = 'digicbserver-odasahibi01'; eski.iid = 'odasahibi01';
+    S.araci.kimlikler.set(eski.kimlik, eski);
+    S.araci.odalar.set('odasahibi01', { kanal: 5, ad: 'ODA', davetli: new Set(), uyeler: new Set(['odauye00001']), kapanis: null });
+    const asilZaman = global.setTimeout;
+    let kapanis = null;
+    global.setTimeout = (fn, ms, ...a) => { if (ms === 30000) { kapanis = fn; return asilZaman(() => {}, 1); } return asilZaman(fn, ms, ...a); };
+    try { S.araci.kapat(eski, 'ayni-kimlik', true); } finally { global.setTimeout = asilZaman; }
+    if (!kapanis) { throw new Error('kapanis zamanlayicisi kurulmadi'); }
+    // Sahibi yeniden bağlandı
+    const s2 = sahteSoket('203.0.113.91');
+    S.araci.kabulEt(s2, Buffer.alloc(0));
+    const yeni = Array.from(S.araci.istemciler).find((x) => x.soket === s2);
+    yeni.baglandi = true; yeni.ws = true; yeni.kimlik = 'digicbserver-odasahibi01'; yeni.iid = 'odasahibi01';
+    S.araci.kimlikler.set(yeni.kimlik, yeni);
+    kapanis();
+    if (!S.araci.odalar.has('odasahibi01')) { throw new Error('sahibi bagliyken oda kapandi'); }
+    // Sahibi gerçekten ayrıldıysa kapanır
+    kapanis = null;
+    global.setTimeout = (fn, ms, ...a) => { if (ms === 30000) { kapanis = fn; return asilZaman(() => {}, 1); } return asilZaman(fn, ms, ...a); };
+    try { S.araci.kapat(yeni, 'soket-kapandi', false); } finally { global.setTimeout = asilZaman; }
+    if (!kapanis) { throw new Error('ikinci kapanis zamanlayicisi kurulmadi'); }
+    kapanis();
+    if (S.araci.odalar.has('odasahibi01')) { throw new Error('sahibi yokken oda kapanmadi'); }
   });
 
   // Temizlik

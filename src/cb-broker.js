@@ -217,6 +217,11 @@ const TUTMA_KONU_RE = /^digicbserver\/[pqy]\//;   // yalnız presence (p, q) ve 
 const TIKANMA_KES = 4 * 1024 * 1024;  // yazma tamponu bu kadar biriken (okumayan) istemci düşürülür
 const ADAY_SEVIYE_MAKS = 6;           // abone dizini: bundan derin konular tek tek eşleştirilir
 const ADAY_ONBELLEK_MAKS = 4096;
+const SES_YUK_MAKS = 4096;            // ses (a/) paketi en çok bu kadar bayt: gerçek paket birkaç yüz bayttır (60 ms Opus)
+const TUT_GONDERIM_MAKS = 16 * 1024 * 1024;   // jokerli abonelikte istemci başına tutulan mesaj gönderimi (pencere başına)
+const TUT_GONDERIM_PENCERE_MS = 10000;
+const TESLIM_MAKS = 500;              // web'e bildirilmeyi bekleyen teslim onayı üst sınırı
+const WEB_ONBELLEK_ARA_MS = 30000;    // web eşitleme önbelleği en sık bu aralıkla diske yazılır
 const BOS_ALICI = new Map();
 // Seyrek presence (yetenek "digicbserver/k/1"): bunu bildiren istemciye DEĞİŞMEYEN presence tazelemesi
 // iletilmez; yalnız değişiklik, ayrılış ve en geç SEYREK_MS'de bir tam kopya gider. Bildirmeyen (eski)
@@ -294,6 +299,9 @@ function okuAyar(cfg, log) {
       url: String(w.url),
       token: String(w.token),
       intervalMs: Math.max(SYNC_MIN_MS, Number(w.intervalMs) || 3000),
+      // İsteğe bağlı: son başarılı eşitlemenin kalıcı kısmı bu dosyada tutulur; yeniden başlatmada web'e
+      // ulaşılamazsa engeller / korumalı adlar / yöneticiler buradan yüklenir.
+      cacheFile: typeof w.cacheFile === 'string' && w.cacheFile ? w.cacheFile : null,
     };
   }
 
@@ -448,6 +456,13 @@ function konuGecerli(k) {
   return !!k && !k.includes('+') && !k.includes('#');
 }
 
+/** Konunun seviye sayısı ('/' ile ayrılan parça sayısı). */
+function seviyeSayisi(k) {
+  let n = 1;
+  for (let i = 0; i < k.length; i += 1) { if (k.charCodeAt(i) === 47) { n += 1; } }
+  return n;
+}
+
 /** Sabit zamanlı parola karşılaştırması (SHA-256 özeti üzerinden). */
 function sabitEsit(a, b) {
   const ha = crypto.createHash('sha256').update(String(a)).digest();
@@ -581,6 +596,7 @@ class CbAraci {
     this.supurTimer = setInterval(() => this.supur(), SUPUR_MS);
     if (this.supurTimer.unref) { this.supurTimer.unref(); }
     if (this.ayar.webSync) {
+      this.webOnbellekOku();
       this.esitTimer = setInterval(() => this.esitle(), this.ayar.webSync.intervalMs);
       if (this.esitTimer.unref) { this.esitTimer.unref(); }
       setTimeout(() => this.esitle(), 500).unref();
@@ -913,7 +929,15 @@ class CbAraci {
     const o = this.odalar.get(c.iid);
     if (o && !o.kapanis && !this.kimlikler.has(c.kimlik)) {
       this.odaPresenceSil(c.iid, c.iid);
-      o.kapanis = setTimeout(() => this.odaKapat(c.iid, 'yonetici-baglanti-yok'), ODA_KAPANIS_MS);
+      const odaKimlik = c.iid;
+      const sahipKimlik = c.kimlik;
+      o.kapanis = setTimeout(() => {
+        o.kapanis = null;
+        // Yönetici bu sürede yeniden bağlandıysa (aynı kimlikle devralma dahil) oda kapanmaz.
+        const y = this.kimlikler.get(sahipKimlik);
+        if (y && y.baglandi && !y.kapali) { return; }
+        this.odaKapat(odaKimlik, 'yonetici-baglanti-yok');
+      }, ODA_KAPANIS_MS);
       if (o.kapanis.unref) { o.kapanis.unref(); }
     }
   }
@@ -1006,12 +1030,34 @@ class CbAraci {
     if (!w || this.web.suruyor) { return; }
     this.web.suruyor = true;
     let bitti = false;
+    let teslim = [];
+    let uyariTeslim = [];
+    let istek = null;
+    let sinir = null;
     const son = (veri) => {
       if (bitti) { return; }
       bitti = true;
+      if (sinir) { clearTimeout(sinir); sinir = null; }
       this.web.suruyor = false;
-      if (veri) { this.esitUygula(veri); }
+      if (veri) {
+        this.esitUygula(veri);
+      } else {
+        // Başarısız eşitleme: gönderilemeyen teslim onayları kaybolmasın, sonraki istekte yeniden gider.
+        if (teslim.length) { this.web.adTeslim = teslim.concat(this.web.adTeslim).slice(-TESLIM_MAKS); }
+        if (uyariTeslim.length) { this.web.uyariTeslim = uyariTeslim.concat(this.web.uyariTeslim).slice(-TESLIM_MAKS); }
+      }
     };
+    // Toplam süre sınırı: soket zaman aşımı yalnız sessizlikte dolar; bayt bayt damlayan bir yanıt eşitlemeyi
+    // süresiz "sürüyor" bırakır ve sonraki eşitlemelerin hepsi atlanırdı.
+    sinir = setTimeout(() => {
+      sinir = null;
+      if (bitti) { return; }
+      this.web.hata += 1;
+      if (this.web.hata === 1 || this.web.hata % 100 === 0) { this.log.warn('CB: web esitlemesi hatasi: toplam sure asildi'); }
+      try { if (istek) { istek.destroy(new Error('toplam sure asildi')); } } catch (err) { /* yok */ }
+      son(null);
+    }, SYNC_TIMEOUT_MS * 2);
+    if (sinir.unref) { sinir.unref(); }
     try {
       const liste = [];
       for (const c of this.istemciler) {
@@ -1021,14 +1067,14 @@ class CbAraci {
         liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
           ch: c.kanal, tx: c.tx === true, app: c.app || '', admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
       }
-      const teslim = this.web.adTeslim.splice(0);
-      const uyariTeslim = this.web.uyariTeslim.splice(0);
+      teslim = this.web.adTeslim.splice(0);
+      uyariTeslim = this.web.uyariTeslim.splice(0);
       const gonderilen = { clients: liste };
       if (teslim.length) { gonderilen.rename_done = teslim; }
       if (uyariTeslim.length) { gonderilen.chnotice_done = uyariTeslim; }
       const govde = Buffer.from(JSON.stringify(gonderilen), 'utf8');
       const u = new URL(w.url);
-      const istek = https.request({
+      istek = https.request({
         hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Content-Length': govde.length,
           'X-Broker-Token': w.token, 'User-Agent': 'dvpx-cb-broker' },
@@ -1055,7 +1101,7 @@ class CbAraci {
       istek.on('timeout', () => { istek.destroy(new Error('zaman asimi')); });
       istek.on('error', (err) => {
         this.web.hata += 1;
-        if (this.web.hata === 1 || this.web.hata % 100 === 0) {
+        if (!bitti && (this.web.hata === 1 || this.web.hata % 100 === 0)) {
           this.log.warn(`CB: web esitlemesi hatasi: ${err.message}`);
         }
         son(null);
@@ -1065,6 +1111,53 @@ class CbAraci {
       this.log.warn(`CB: web esitlemesi istisnasi: ${err.message}`);
       son(null);
     }
+  }
+
+  /**
+   * Web eşitlemesinin kalıcı kısmını (engeller, korumalı adlar, yöneticiler, moderatörler, susturma, kanal
+   * kısıtlaması, kanal uyarısı ayarı) diske yazar. Tek seferlik komutlar (kes, düşür, mesaj, ad değişikliği,
+   * elle uyarı) yazılmaz. Dosya ayarlanmamışsa ya da yazılamıyorsa sessizce geçilir (bir kez uyarır).
+   */
+  webOnbellekYaz(j) {
+    const w = this.ayar.webSync;
+    if (!w || !w.cacheFile || this.web.onbellekYukleniyor) { return; }
+    const kalici = { ok: true, blocks: j.blocks, protected: j.protected, admins: j.admins,
+      mod_protected: j.mod_protected, mods: j.mods, mutes: j.mutes, chlocks: j.chlocks };
+    if (j.chnotice && typeof j.chnotice === 'object' && !Array.isArray(j.chnotice)) {
+      const { send, ...kalan } = j.chnotice;
+      kalici.chnotice = kalan;
+    }
+    let metin;
+    try { metin = JSON.stringify(kalici); } catch (err) { return; }
+    const simdi = Date.now();
+    if (metin === this.web.onbellekMetin || simdi - (this.web.onbellekZaman || 0) < WEB_ONBELLEK_ARA_MS) { return; }
+    this.web.onbellekMetin = metin;
+    this.web.onbellekZaman = simdi;
+    fs.writeFile(w.cacheFile, metin, { mode: 0o600 }, (err) => {
+      if (err && !this.web.onbellekUyari) {
+        this.web.onbellekUyari = true;
+        this.log.warn(`CB: web esitleme onbellegi yazilamadi: ${err.message}`);
+      }
+    });
+  }
+
+  /** Başlangıç: web'e ulaşılana dek son bilinen engeller / korumalı adlar / yöneticiler önbellekten yüklenir. */
+  webOnbellekOku() {
+    const w = this.ayar.webSync;
+    if (!w || !w.cacheFile) { return; }
+    let j = null;
+    try {
+      j = JSON.parse(fs.readFileSync(w.cacheFile, 'utf8'));
+    } catch (err) {
+      if (err.code !== 'ENOENT') { this.log.warn(`CB: web esitleme onbellegi okunamadi: ${err.message}`); }
+      return;
+    }
+    if (!j || typeof j !== 'object' || j.ok !== true) { return; }
+    this.web.onbellekYukleniyor = true;
+    try { this.esitUygula(j); } finally { this.web.onbellekYukleniyor = false; }
+    this.web.tamam = false;   // gerçek eşitleme henüz yapılmadı
+    try { this.web.onbellekMetin = JSON.stringify(j); } catch (err) { /* yok */ }
+    this.log.info(`CB: web esitleme onbellegi yuklendi (${this.web.engel.install.size + this.web.engel.nick.size + this.web.engel.ip.size} engel, ${this.web.korunan.size} korumali ad, ${this.web.yoneticiler.size} yonetici)`);
   }
 
   esitUygula(j) {
@@ -1126,6 +1219,7 @@ class CbAraci {
       // Kanal uyarısı: alan yoksa (eski web) önceki ayar korunur
       if (j.chnotice && typeof j.chnotice === 'object' && !Array.isArray(j.chnotice)) { this.uyariUygula(j.chnotice); }
       this.web.tamam = true;
+      this.webOnbellekYaz(j);
 
       this.adDegistir(j.rename);
       const kes = new Set(dizi(j.kick));
@@ -1322,7 +1416,16 @@ class CbAraci {
       c.soket.end(`HTTP/1.1 ${kod} ${mesaj}\r\n${ekBaslik || ''}Connection: close\r\nContent-Length: 0\r\n\r\n`);
     } catch (err) { /* yok */ }
     c.kapali = true;
+    if (c.elZamanAsimi) { clearTimeout(c.elZamanAsimi); c.elZamanAsimi = null; }
     this.istemciler.delete(c);
+    // Adres sayacı burada bırakılır: kapat() "zaten kapalı" diye hemen döner. Bırakılmazsa WebSocket olmayan
+    // her istek o adresin sayacını kalıcı artırır; 20 istekten sonra adresin tüm kullanıcıları 503 alır.
+    this.ipBekleyenBitti(c);
+    if (c.ipSayildi) {
+      c.ipSayildi = false;
+      const sy = this.ipSayac.get(c.ip);
+      if (sy) { sy.toplam -= 1; if (sy.toplam <= 0) { this.ipSayac.delete(c.ip); } }
+    }
     setTimeout(() => { try { c.soket.destroy(); } catch (e) { /* yok */ } }, 1000).unref();
   }
 
@@ -1572,7 +1675,9 @@ class CbAraci {
       // konusuna vasiyet bırakılamaz (yoksa sıradan istemci "kes" komutunu vasiyetle gönderebilirdi).
       if (vasiyet) {
         const vs = konuSahibi(vasiyet.konu);
-        if (/^digicbserver\/(x|oz|e)\//.test(vasiyet.konu) || (vs && c.iid && vs.id !== c.iid)) {
+        // k/ (yetenek, kanal kısıtlaması) ve n/ (kanal uyarısı) yalnız broker'dan çıkar: vasiyetle de yazılamaz.
+        if (/^digicbserver\/(x|oz|e|k|n)\//.test(vasiyet.konu) || seviyeSayisi(vasiyet.konu) > ADAY_SEVIYE_MAKS
+            || (vs && c.iid && vs.id !== c.iid)) {
           this.log.warn(`CB: izinsiz vasiyet konusu yok sayildi ${kimlik.s} (${c.ip})`);
           vasiyet = null;
         }
@@ -1675,7 +1780,12 @@ class CbAraci {
     c.yayinTazeleme = false;
     c.seyrekAday = null;
     c.rxKapali = false;
-    if (icKonu !== null && this.yonetimIzni(c, icKonu, yuk)) {
+    // Uygulamalar en çok 4 seviyeli konu kullanır. Daha derin konu her yayında tüm istemcilerin aboneliklerini
+    // tek tek taratır (tek istemci broker'ı yavaşlatabilir); ses paketi de birkaç yüz bayttır.
+    const reddet = icKonu !== null && (seviyeSayisi(icKonu) > ADAY_SEVIYE_MAKS
+      || (yuk.length > SES_YUK_MAKS && icKonu.startsWith(`${ONEK}a/`)));
+    if (reddet) { c.dusen += 1; this.sayac.hizDusen += 1; }
+    if (icKonu !== null && !reddet && this.yonetimIzni(c, icKonu, yuk)) {
       const simdi = Date.now();
       if (simdi - c.yayinPencere >= 1000) {
         c.yayinPencere = simdi;
@@ -2096,12 +2206,25 @@ class CbAraci {
     }
     const onek = joker < 0 ? filtre : filtre.slice(0, joker);
     const simdi = Date.now();
+    // Jokerli abonelik tüm tutulan mesajları yeniden gönderir; abonelikte hız sınırı olmadığından tek istemci
+    // küçük paketlerle çok büyük gönderim tetikleyebilirdi. İstemci başına pencere bütçesi uygulanır.
+    if (joker >= 0 && simdi - (c.tutPencere || 0) >= TUT_GONDERIM_PENCERE_MS) { c.tutPencere = simdi; c.tutBayt = 0; }
     for (const [konu, kayit] of aday) {
       if (c.kapali) { return; }
       if (!konu.startsWith(onek) || simdi - kayit.ts > TUTMA_TTL_MS) { continue; }
       if (!eslesir(filtre, konu)) { continue; }
       const oda = ozelOda(konu);
       if (oda !== null && !this.odaUyesi(c, oda)) { continue; }
+      if (joker >= 0) {
+        if ((c.tutBayt || 0) + kayit.yuk.length > TUT_GONDERIM_MAKS) {
+          if (!c.tutUyari) {
+            c.tutUyari = true;
+            this.log.warn(`CB: tutulan mesaj gonderim siniri asildi ${c.kimlik || c.id} (${c.ip})`);
+          }
+          return;
+        }
+        c.tutBayt = (c.tutBayt || 0) + kayit.yuk.length;
+      }
       const paket = mqttPaket(0x31, Buffer.concat([mqttDizgi(this.disaCevir(c, konu)), kayit.yuk]));
       this.gonderSoket(c, wsKare(0x2, paket));
     }
