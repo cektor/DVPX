@@ -220,6 +220,12 @@ const ADAY_ONBELLEK_MAKS = 4096;
 const SES_YUK_MAKS = 4096;            // ses (a/) paketi en çok bu kadar bayt: gerçek paket birkaç yüz bayttır (60 ms Opus)
 const TUT_GONDERIM_MAKS = 16 * 1024 * 1024;   // jokerli abonelikte istemci başına tutulan mesaj gönderimi (pencere başına)
 const TUT_GONDERIM_PENCERE_MS = 10000;
+// Sunucu tarafı yayın süresi sınırı (TOT): uygulamadaki en uzun süreli seçenek 600 sn'dir; sınır uygulamada
+// denetlendiğinden değiştirilmiş bir istemci kanalı saatlerce tutabilir. Kesintisiz yayın bu süreyi aşarsa ses
+// atılır (kanal kilidi boşalır) ve kısa bir bekleme uygulanır. Yönetici, acil anons, yerel bağlantı ve özel
+// odalar muaftır. cb.maxTxSec ile değiştirilir (0 = kapalı).
+const TOT_VARSAYILAN_SN = 620;
+const TOT_BEKLEME_MS = 10000;
 const TLS_YENILE_MS = 10 * 60 * 1000;   // sertifika dosyası bu aralıkla yoklanır
 // Tutulan mesaj deposu ortaktır (TUTMA_MAKS): tek istemci binlerce konuya saklı mesaj yazıp belleği şişirmesin,
 // kapasite dolunca başkalarının presence'ını depodan attırmasın. Uygulama kişi başına en çok 5 konu tutar
@@ -271,6 +277,8 @@ function okuAyar(cfg, log) {
 
   const ayar = {
     enabled: c.enabled !== false,
+    totMs: Number.isFinite(Number(c.maxTxSec)) && Number(c.maxTxSec) >= 0 && c.maxTxSec !== null && c.maxTxSec !== ''
+      ? Math.floor(Number(c.maxTxSec)) * 1000 : TOT_VARSAYILAN_SN * 1000,
     user: String(c.user || VARSAYILAN_KULLANICI),
     password: String(c.password || VARSAYILAN_PAROLA),
     maxClients: Number.isFinite(Number(c.maxClients)) && Number(c.maxClients) > 0
@@ -2003,11 +2011,26 @@ class CbAraci {
       }
     }
     if (c.kesik) {
-      if (simdi - c.sonSes > SES_SUSMA_MS) {
+      if (simdi - c.sonSes > SES_SUSMA_MS && simdi >= (c.totBekleme || 0)) {
         c.kesik = false;            // istemci sustu: yeni yayın serbest
       } else {
         c.sonSes = simdi;
         c.dusen += 1;
+        return false;
+      }
+    }
+    // Yayın süresi sınırı: kesintisiz yayın (aralarında SES_SUSMA_MS'ten kısa boşluk) çok uzarsa kesilir.
+    if (this.ayar.totMs > 0 && oda === null && !c.yerel && c.app !== ANONS_UYGULAMA) {
+      if (!c.yayinBas || simdi - c.sonSes > SES_SUSMA_MS) {
+        c.yayinBas = simdi;
+      } else if (simdi - c.yayinBas > this.ayar.totMs && !this.yonetici(c)) {
+        c.kesik = true;
+        c.totBekleme = simdi + TOT_BEKLEME_MS;
+        c.yayinBas = 0;
+        c.sonSes = simdi;
+        c.dusen += 1;
+        this.sayac.totKesilen = (this.sayac.totKesilen || 0) + 1;
+        this.log.info(`CB: yayin suresi doldu, ses kesildi ${c.kimlik} (kanal ${konu.split('/')[2]}, ${Math.round(this.ayar.totMs / 1000)} sn)`);
         return false;
       }
     }

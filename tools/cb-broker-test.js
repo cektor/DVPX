@@ -965,6 +965,47 @@ async function main() {
     esit(S.araci.tutIp.size, 0, 'adres sayaci sizmadi');
   });
 
+  await sina('yayin suresi siniri: kesintisiz yayin cb.maxTxSec sonra kesilir, kanal bosalir; bekleme sonrasi yeniden konusur; yerel muaf', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const S = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', maxTxSec: 1 } }, 'TOT');
+    const d = await istemci(S.port);
+    esit(await mqttBaglan(d, { kimlik: 'tot-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    d.mqtt(abonePaketi(3, [['chwi/a/7/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const a1 = await istemci(S.port);
+    esit(await mqttBaglan(a1, { kimlik: 'chwi-totaaaaa1', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const a2 = await istemci(S.port);
+    esit(await mqttBaglan(a2, { kimlik: 'chwi-totbbbbb2', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const bul = (parca) => [...S.araci.istemciler].find((x) => String(x.kimlik).includes(parca));
+    const s1 = bul('totaaaaa1');
+    s1.yerel = false;
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('chwi/a/');
+    // a1 1,6 sn kesintisiz konuşur (sınır 1 sn): sonraki paketler atılır
+    const topla = d.topla(ses, 2300);
+    for (let i = 0; i < 16; i += 1) { a1.mqtt(yayinPaketi('chwi/a/7/totaaaaa1', `p${i}`, 0, false, 0)); await bekleMs(100); }
+    // Kanal boşaldı (600 ms): a1 hâlâ basıyorken a2 konuşabilir
+    await bekleMs(650);
+    a1.mqtt(yayinPaketi('chwi/a/7/totaaaaa1', 'kesikken', 0, false, 0));
+    a2.mqtt(yayinPaketi('chwi/a/7/totbbbbb2', 'a2-konustu', 0, false, 0));
+    const gelen = (await topla).map((e) => e.yuk);
+    if (!gelen.includes('p0') || !gelen.includes('p9')) { throw new Error('sinirdan onceki ses gelmedi'); }
+    esit(gelen.includes('p15'), false, 'sinirdan sonraki ses');
+    esit(gelen.includes('kesikken'), false, 'kesikken ses');
+    esit(gelen.includes('a2-konustu'), true, 'kanal bosaldi');
+    esit(s1.kesik, true, 'kesik');
+    // Bekleme (10 sn) dolmadan susup yeniden basarsa yine atılır; dolunca konuşur
+    await bekleMs(1700);
+    a1.mqtt(yayinPaketi('chwi/a/7/totaaaaa1', 'erken', 0, false, 0));
+    esit((await d.topla(ses, 300)).length, 0, 'bekleme suresinde');
+    s1.totBekleme = Date.now() - 1;
+    await bekleMs(1600);
+    a1.mqtt(yayinPaketi('chwi/a/7/totaaaaa1', 'yeniden', 0, false, 0));
+    esit((await d.topla(ses, 300)).map((e) => e.yuk).join(','), 'yeniden', 'bekleme sonrasi');
+    // Aralıklı konuşan (1,5 sn'den uzun boşluk) hiç kesilmez; yerel bağlantı muaf
+    for (let i = 0; i < 14; i += 1) { a2.mqtt(yayinPaketi('chwi/a/7/totbbbbb2', `y${i}`, 0, false, 0)); await bekleMs(100); }
+    esit(bul('totbbbbb2').kesik, false, 'yerel muaf');
+  });
+
   await sina('yayin hiz siniri: saniyede 120 (fazlasi dusurulur)', async () => {
     const s = await istemci(A.port);
     await mqttBaglan(s, { kimlik: 'hiz-s', kullanici: 'u1', parola: 'p1' });
