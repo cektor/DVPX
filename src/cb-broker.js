@@ -220,6 +220,12 @@ const ADAY_ONBELLEK_MAKS = 4096;
 const SES_YUK_MAKS = 4096;            // ses (a/) paketi en çok bu kadar bayt: gerçek paket birkaç yüz bayttır (60 ms Opus)
 const TUT_GONDERIM_MAKS = 16 * 1024 * 1024;   // jokerli abonelikte istemci başına tutulan mesaj gönderimi (pencere başına)
 const TUT_GONDERIM_PENCERE_MS = 10000;
+const TLS_YENILE_MS = 10 * 60 * 1000;   // sertifika dosyası bu aralıkla yoklanır
+// Tutulan mesaj deposu ortaktır (TUTMA_MAKS): tek istemci binlerce konuya saklı mesaj yazıp belleği şişirmesin,
+// kapasite dolunca başkalarının presence'ını depodan attırmasın. Uygulama kişi başına en çok 5 konu tutar
+// (presence, özel oda presence'ı, 3 yol durumu yuvası).
+const TUT_ISTEMCI_MAKS = 32;          // bir bağlantının aynı anda tutabildiği farklı konu
+const TUT_IP_CARPAN = 8;              // bir adresin tutabildiği konu = cb.maxPerIp × bu (ortak NAT arkasındakiler için)
 const TESLIM_MAKS = 500;              // web'e bildirilmeyi bekleyen teslim onayı üst sınırı
 const WEB_ONBELLEK_ARA_MS = 30000;    // web eşitleme önbelleği en sık bu aralıkla diske yazılır
 const BOS_ALICI = new Map();
@@ -272,6 +278,7 @@ function okuAyar(cfg, log) {
     maxPerIp: Number.isFinite(Number(c.maxPerIp)) && Number(c.maxPerIp) > 0
       ? Math.floor(Number(c.maxPerIp)) : IP_MAKS_VARSAYILAN,
     tlsCtx: null,
+    tlsDosya: null,
     webSync: null,
     appKeys: {},
     // Eski sürüm geçişi YALNIZ açıkça istenirse açılır (cb.legacy: true ya da cb.legacyUntil).
@@ -318,14 +325,42 @@ function okuAyar(cfg, log) {
         cert: fs.readFileSync(certYolu),
         key: fs.readFileSync(keyYolu),
       });
+      ayar.tlsDosya = { cert: certYolu, key: keyYolu, damga: tlsDamga(certYolu, keyYolu) };
     } catch (err) {
       log.warn(`CB TLS devre disi / CB TLS disabled: ${err.message}`);
       ayar.tlsCtx = null;
+      // Dosyalar sonradan gelirse (sertifika henüz alınmadı) yeniden başlatmadan açılır.
+      ayar.tlsDosya = { cert: certYolu, key: keyYolu, damga: tlsDamga(certYolu, keyYolu) };
     }
   } else if (certYolu || keyYolu) {
     log.warn('CB TLS devre disi: tlsCert ve tlsKey birlikte verilmeli / both tlsCert and tlsKey are required');
   }
   return ayar;
+}
+
+function tlsDamga(certYolu, keyYolu) {
+  try { return `${fs.statSync(certYolu).mtimeMs}/${fs.statSync(keyYolu).mtimeMs}`; } catch (err) { return null; }
+}
+
+/**
+ * Sertifika dosyası değiştiyse (Let's Encrypt yenilemesi) yeniden yükler: servis yeniden başlatılmaz, bağlı
+ * istemciler düşmez, yeni bağlantılar yeni sertifikayı alır. Yeni dosya bozuksa eskisi kullanılmaya devam eder.
+ * Açılışta dosya yoktuysa (sertifika sonradan alındı) TLS yolu da böyle açılır.
+ */
+function tlsYenile(ayar, log) {
+  const d = ayar.tlsDosya;
+  if (!d) { return false; }
+  const damga = tlsDamga(d.cert, d.key);
+  if (damga === null || damga === d.damga) { return false; }
+  d.damga = damga;
+  try {
+    ayar.tlsCtx = tls.createSecureContext({ cert: fs.readFileSync(d.cert), key: fs.readFileSync(d.key) });
+    log.info('CB: TLS sertifikasi yeniden yuklendi / TLS certificate reloaded');
+    return true;
+  } catch (err) {
+    log.warn(`CB: yeni TLS sertifikasi yuklenemedi, eskisi kullaniliyor: ${err.message}`);
+    return false;
+  }
 }
 
 /** TCP sunucusu nesnesini (ilk seviye özelliklerde) bulur. */
@@ -550,6 +585,8 @@ class CbAraci {
     this.imzaliKurulumlar = new Set();
     /** konu -> { yuk: Buffer, qos, ts } */
     this.tutulan = new Map();
+    this.tutIp = new Map();        // adres -> o adresin tuttuğu konu sayısı
+    this.tutYazan = null;          // o an yayını işlenen istemci (tutulan mesaj kotası için)
     /** Abone dizini: filtre -> Map(istemci -> verilen QoS). yay() yalnız eşleşebilecek filtrelere bakar. */
     this.aboneDizin = new Map();
     /** konu -> eşleşebilecek filtreler (konuAdaylari önbelleği) */
@@ -1288,6 +1325,8 @@ class CbAraci {
         kimlik: null,
         anahtar: 0,
         abonelikler: new Map(),   // filtre -> verilen QoS (0 veya 1)
+        yerel,                    // loopback (anons, köprü, sınamalar): adres ve tutulan mesaj kotası uygulanmaz
+        tutKonular: new Set(),    // bu bağlantının depoya yazdığı tutulan konular
         vasiyet: null,            // { konu, yuk, qos, tut }
         yayinPencere: 0,
         yayinSayi: 0,
@@ -1797,11 +1836,13 @@ class CbAraci {
         this.sayac.hizDusen += 1;
       } else if (c.yukYerine) {
         // Susturulan: diğerlerine TX'siz presence, kendisine aslı
-        this.yay(icKonu, c.yukYerine, qos, tut, c, yuk, c.yayinTazeleme);
+        this.tutYazan = c;
+        try { this.yay(icKonu, c.yukYerine, qos, tut, c, yuk, c.yayinTazeleme); } finally { this.tutYazan = null; }
         if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       } else {
         this.yalnizYonetici = c.rxKapali === true;
-        try { this.yay(icKonu, yuk, qos, tut, null, null, c.yayinTazeleme); } finally { this.yalnizYonetici = false; }
+        this.tutYazan = c;
+        try { this.yay(icKonu, yuk, qos, tut, null, null, c.yayinTazeleme); } finally { this.yalnizYonetici = false; this.tutYazan = null; }
         if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       }
     }
@@ -2089,13 +2130,23 @@ class CbAraci {
 
     if (tut) {
       if (yuk.length === 0) {
-        this.tutulan.delete(konu);
+        this.tutulanSil(konu);
       } else {
-        if (!this.tutulan.has(konu) && this.tutulan.size >= TUTMA_MAKS) {
-          this.tutulanSuprur(true);
-        }
-        if (this.tutulan.size < TUTMA_MAKS || this.tutulan.has(konu)) {
-          this.tutulan.set(konu, { yuk: Buffer.from(yuk), qos, ts: Date.now() });
+        const eski = this.tutulan.get(konu);
+        const yazan = this.tutYazan;
+        if (eski) {
+          // Var olan konu güncellenir; kota sahibi değişmez.
+          this.tutulan.set(konu, { yuk: Buffer.from(yuk), qos, ts: Date.now(), ip: eski.ip });
+        } else if (this.tutKotaVar(yazan, konu)) {
+          if (this.tutulan.size >= TUTMA_MAKS) { this.tutulanSuprur(true); }
+          if (this.tutulan.size < TUTMA_MAKS) {
+            const ip = yazan && !yazan.yerel ? yazan.ip : null;
+            this.tutulan.set(konu, { yuk: Buffer.from(yuk), qos, ts: Date.now(), ip });
+            if (ip) { this.tutIp.set(ip, (this.tutIp.get(ip) || 0) + 1); }
+            if (yazan) { yazan.tutKonular.add(konu); }
+          }
+        } else {
+          tut = false;   // kota doldu: mesaj yine dağıtılır, yalnız saklanmaz
         }
       }
     }
@@ -2248,17 +2299,45 @@ class CbAraci {
 
   /* ── Tutulan mesajlar: süre sonu ───────────────────────────────────── */
 
+  /** Tutulan kaydı siler ve adres kotasını geri verir. */
+  tutulanSil(konu) {
+    const kayit = this.tutulan.get(konu);
+    if (!kayit) { return; }
+    this.tutulan.delete(konu);
+    if (kayit.ip) {
+      const n = (this.tutIp.get(kayit.ip) || 0) - 1;
+      if (n > 0) { this.tutIp.set(kayit.ip, n); } else { this.tutIp.delete(kayit.ip); }
+    }
+  }
+
+  /** Bu istemci yeni bir konuya saklı mesaj yazabilir mi? (broker'ın kendi yayınları ve yerel bağlantılar sınırsız) */
+  tutKotaVar(c, konu) {
+    if (!c || c.yerel) { return true; }
+    if (c.tutKonular.size >= TUT_ISTEMCI_MAKS) {
+      for (const k of c.tutKonular) { if (!this.tutulan.has(k)) { c.tutKonular.delete(k); } }
+    }
+    const ipSayi = this.tutIp.get(c.ip) || 0;
+    if (c.tutKonular.size < TUT_ISTEMCI_MAKS && ipSayi < this.ayar.maxPerIp * TUT_IP_CARPAN) { return true; }
+    c.dusen += 1;
+    this.sayac.hizDusen += 1;
+    if (!c.tutUyari) {
+      c.tutUyari = true;
+      this.log.warn(`CB: tutulan mesaj kotasi doldu ${c.kimlik || c.id} (${c.ip}, istemci ${c.tutKonular.size}, adres ${ipSayi})`);
+    }
+    return false;
+  }
+
   /** Süresi dolanları siler. zorla=true iken kapasite için bir miktar da yer açar. */
   tutulanSuprur(zorla) {
     const simdi = Date.now();
     for (const [konu, kayit] of this.tutulan) {
-      if (simdi - kayit.ts > TUTMA_TTL_MS) { this.tutulan.delete(konu); }
+      if (simdi - kayit.ts > TUTMA_TTL_MS) { this.tutulanSil(konu); }
     }
     if (zorla && this.tutulan.size >= TUTMA_MAKS) {
       // Kapasite dolduysa en eski kayıtlardan birkaçını at (nadir durum).
       let sayi = 0;
-      for (const konu of this.tutulan.keys()) {
-        this.tutulan.delete(konu);
+      for (const konu of [...this.tutulan.keys()].slice(0, 100)) {
+        this.tutulanSil(konu);
         sayi += 1;
         if (sayi >= 100) { break; }
       }
@@ -2296,7 +2375,8 @@ class CbAraci {
       c.vasiyet = null;
       try {
         if (v.tut) {
-          this.yay(v.konu, v.yuk, v.qos, true);
+          this.tutYazan = c;
+          try { this.yay(v.konu, v.yuk, v.qos, true); } finally { this.tutYazan = null; }
         } else {
           this.yay(v.konu, v.yuk, v.qos, false);
         }
@@ -2481,6 +2561,11 @@ function cbBaslat({ tcp, cfg, log: ham }) {
   const araci = new CbAraci(ayar, log);
   demuxKur(srv, araci, ayar, log);
   araci.basla();
+  if (ayar.tlsDosya) {
+    const t = setInterval(() => { try { tlsYenile(ayar, log); } catch (err) { /* yok */ } }, TLS_YENILE_MS);
+    if (t.unref) { t.unref(); }
+    araci.tlsYenile = () => tlsYenile(ayar, log);
+  }
 
   const anahtarlar = Object.keys(ayar.appKeys);
   if (anahtarlar.length < UYGULAMALAR.length) {

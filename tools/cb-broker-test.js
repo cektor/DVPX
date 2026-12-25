@@ -919,6 +919,52 @@ async function main() {
     esit(var_.length, 0, 'silinen tutulan geldi');
   });
 
+  await sina('tutulan mesaj kotasi: baglanti basina 32 konu, adres basina maxPerIp x 8; silinince yer acilir', async () => {
+    const S = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', maxPerIp: 5 } }, 'K');
+    const y = await istemci(S.port);
+    esit(await mqttBaglan(y, { kimlik: 'kota-y01', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const sy = S.araci.kimlikler.get('kota-y01');
+    sy.yerel = false; sy.ip = '203.0.113.9';
+    const yaz = async (c, konu, yuk, pid) => {
+      c.mqtt(yayinPaketi(konu, yuk, 1, true, pid));
+      await c.bekle((e) => e.t === 'PUBACK' && e.pid === pid, 2000);
+    };
+    for (let i = 0; i < 40; i += 1) { await yaz(y, `chwi/y/kotaaaaa${i}_0`, 'x', 100 + i); }
+    esit(S.araci.tutulan.size, 32, 'baglanti siniri');
+    esit(S.araci.tutIp.get('203.0.113.9'), 32, 'adres sayaci');
+    // Var olan konu güncellenir, yeni konu açılmaz
+    await yaz(y, 'chwi/y/kotaaaaa0_0', 'yeni', 200);
+    esit(S.araci.tutulan.get('digicbserver/y/kotaaaaa0_0').yuk.toString(), 'yeni', 'guncelleme');
+    // Silince yer açılır
+    await yaz(y, 'chwi/y/kotaaaaa1_0', '', 201);
+    esit(S.araci.tutIp.get('203.0.113.9'), 31, 'silince sayac');
+    await yaz(y, 'chwi/y/kotaaaaa50_0', 'x', 202);
+    esit(S.araci.tutulan.has('digicbserver/y/kotaaaaa50_0'), true, 'yer acildi');
+    // Aynı adresten ikinci bağlantı: adres sınırı 5 x 8 = 40
+    const z = await istemci(S.port);
+    esit(await mqttBaglan(z, { kimlik: 'kota-z01', kullanici: 'u1', parola: 'p1' }), 0, 'rc2');
+    const sz = S.araci.kimlikler.get('kota-z01');
+    sz.yerel = false; sz.ip = '203.0.113.9';
+    for (let i = 0; i < 20; i += 1) { await yaz(z, `chwi/y/kotabbbbb${i}_0`, 'x', 300 + i); }
+    esit(S.araci.tutIp.get('203.0.113.9'), 40, 'adres siniri');
+    esit(S.araci.tutulan.size, 40, 'depo');
+    // Başka adres etkilenmez; kota dolsa da mesaj abonelere yine dağıtılır
+    const d = await istemci(S.port);
+    esit(await mqttBaglan(d, { kimlik: 'kota-d01', kullanici: 'u1', parola: 'p1' }), 0, 'rc3');
+    d.mqtt(abonePaketi(1, [['chwi/y/kotaccccc1_0', 1]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    await yaz(z, 'chwi/y/kotaccccc1_0', 'canli', 400);
+    await d.bekle((e) => e.t === 'PUBLISH' && e.yuk === 'canli', 2000);
+    esit(S.araci.tutulan.has('digicbserver/y/kotaccccc1_0'), false, 'kota dolu: saklanmadi');
+    await yaz(d, 'chwi/y/kotaddddd1_0', 'x', 401);
+    esit(S.araci.tutulan.has('digicbserver/y/kotaddddd1_0'), true, 'baska adres yazar');
+    // Süresi dolan kayıtlar kotayı geri verir
+    for (const k of S.araci.tutulan.values()) { k.ts = 0; }
+    S.araci.tutulanSuprur(false);
+    esit(S.araci.tutulan.size, 0, 'sure doldu');
+    esit(S.araci.tutIp.size, 0, 'adres sayaci sizmadi');
+  });
+
   await sina('yayin hiz siniri: saniyede 120 (fazlasi dusurulur)', async () => {
     const s = await istemci(A.port);
     await mqttBaglan(s, { kimlik: 'hiz-s', kullanici: 'u1', parola: 'p1' });
@@ -939,6 +985,53 @@ async function main() {
     esit(await mqttBaglan(p, { kimlik: 'tls-p', kullanici: 'u1', parola: 'p1' }), 0, 'TLS rc');
     p.mqtt(yayinPaketi('chwi/p/tls-p', '{"ch":1}', 1, true, 21));
     await p.bekle((e) => e.t === 'PUBACK', 2000);
+  });
+
+  await sina('TLS sertifikasi yenilenince yeniden baslatmadan yuklenir; bozuk dosyada eskisi kalir, bagli istemci dusmez', async () => {
+    const d2 = path.join(dizin, 'yenile');
+    fs.mkdirSync(d2, { recursive: true });
+    const c2 = path.join(d2, 'c.pem'); const k2 = path.join(d2, 'k.pem');
+    const uret = (cn) => execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', k2,
+      '-out', c2, '-days', '3', '-subj', `/CN=${cn}`], { stdio: 'ignore' });
+    uret('ilk.test');
+    const T = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', tls: true, tlsCert: c2, tlsKey: k2 } }, 'T');
+    const cn = () => new Promise((res, rej) => {
+      const s = tls.connect({ host: '127.0.0.1', port: T.port, rejectUnauthorized: false }, () => {
+        const ad = s.getPeerCertificate().subject.CN; s.destroy(); res(ad);
+      });
+      s.on('error', rej);
+    });
+    esit(await cn(), 'ilk.test', 'ilk sertifika');
+    const bagli = await istemci(T.port, { tls: true });
+    esit(await mqttBaglan(bagli, { kimlik: 'tls-kalici', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    esit(T.araci.tlsYenile(), false, 'degismeden yenilenmez');
+    uret('ikinci.test');
+    const ileri = new Date(Date.now() + 5000); fs.utimesSync(c2, ileri, ileri);
+    esit(T.araci.tlsYenile(), true, 'yenilendi');
+    esit(await cn(), 'ikinci.test', 'yeni sertifika');
+    fs.writeFileSync(c2, 'bozuk');
+    esit(T.araci.tlsYenile(), false, 'bozuk dosya');
+    esit(await cn(), 'ikinci.test', 'eski sertifika kaldi');
+    bagli.mqtt(yayinPaketi('chwi/p/tls-kalici', '{"ch":1}', 1, false, 31));
+    await bagli.bekle((e) => e.t === 'PUBACK', 2000);
+  });
+
+  await sina('TLS sertifikasi acilista yoksa duz yol calisir; dosya gelince yeniden baslatmadan TLS acilir', async () => {
+    const d3 = path.join(dizin, 'sonradan');
+    fs.rmSync(d3, { recursive: true, force: true });
+    fs.mkdirSync(d3, { recursive: true });
+    const c3 = path.join(d3, 'c.pem'); const k3 = path.join(d3, 'k.pem');
+    const U = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', tls: true, tlsCert: c3, tlsKey: k3 } }, 'U');
+    const duz = await istemci(U.port);
+    esit(await mqttBaglan(duz, { kimlik: 'sonra-duz', kullanici: 'u1', parola: 'p1' }), 0, 'duz rc');
+    esit(U.araci.tlsYenile(), false, 'dosya yokken');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', k3,
+      '-out', c3, '-days', '3', '-subj', '/CN=sonradan.test'], { stdio: 'ignore' });
+    esit(U.araci.tlsYenile(), true, 'dosya gelince');
+    const sifreli = await istemci(U.port, { tls: true });
+    esit(await mqttBaglan(sifreli, { kimlik: 'sonra-tls', kullanici: 'u1', parola: 'p1' }), 0, 'TLS rc');
+    duz.mqtt(yayinPaketi('chwi/p/sonra-duz', '{"ch":1}', 1, false, 41));
+    await duz.bekle((e) => e.t === 'PUBACK', 2000);
   });
 
   await sina('cb.tls=true + listen.tls yedegi ile TLS acilir', async () => {
