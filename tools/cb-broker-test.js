@@ -299,6 +299,7 @@ const sonuc = [];
 const acik = [];
 
 async function sina(ad, fn) {
+  if (process.env.SINA && !ad.includes(process.env.SINA)) { return; }   // tek sınama: SINA='kanal moderatoru'
   try {
     await fn();
     sonuc.push({ ad, ok: true });
@@ -1006,6 +1007,52 @@ async function main() {
     esit(bul('totbbbbb2').kesik, false, 'yerel muaf');
   });
 
+  await sina('konu sahipligi: baskasinin presence / ses / yol konusuna yayin atilir; kendi konusu gecer; mod dosyadan yeniden baslatmadan degisir', async () => {
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const dosya = path.join(dizin, 'calisma.json');
+    fs.writeFileSync(dosya, JSON.stringify({ ownTopics: 'log' }));
+    const S = await sunucuKur({ cb: { legacy: true, user: 'u1', password: 'p1', runtimeFile: dosya } }, 'SAH');
+    esit(S.araci.ayar.ownTopics, 'log', 'acilista dosyadan');
+    const d = await istemci(S.port);
+    esit(await mqttBaglan(d, { kimlik: 'sah-d', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    d.mqtt(abonePaketi(3, [['chwi/a/5/+', 0], ['chwi/p/+', 0], ['chwi/y/+', 0]]));
+    await d.bekle((e) => e.t === 'SUBACK', 2000);
+    const k = await istemci(S.port);
+    esit(await mqttBaglan(k, { kimlik: 'chwi-saldirgan1', kullanici: 'u1', parola: 'p1' }), 0, 'rc');
+    const sk = [...S.araci.istemciler].find((x) => String(x.kimlik).includes('saldirgan1'));
+    sk.yerel = false;
+    esit(sk.iid, 'saldirgan1', 'kurulum kimligi');
+    const hepsi = (e) => e.t === 'PUBLISH';
+    const dene = async (ek) => {
+      k.mqtt(yayinPaketi('chwi/p/kurbanaaaa1', JSON.stringify({ name: 'SAHTE' + ek, ch: 5 }), 0, false, 0));
+      k.mqtt(yayinPaketi('chwi/a/5/kurbanaaaa1', 'sahte-ses' + ek, 0, false, 0));
+      k.mqtt(yayinPaketi('chwi/y/kurbanaaaa1_0', 'sahte-yol' + ek, 0, false, 0));
+      k.mqtt(yayinPaketi('chwi/p/saldirgan1', JSON.stringify({ name: 'KENDI' + ek, ch: 5 }), 0, false, 0));
+      k.mqtt(yayinPaketi('chwi/a/5/saldirgan1', 'kendi-ses' + ek, 0, false, 0));
+      k.mqtt(yayinPaketi('chwi/y/saldirgan1_0', 'kendi-yol' + ek, 0, false, 0));
+      return (await d.topla(hepsi, 400)).map((e) => e.konu);
+    };
+    // "log": hepsi geçer, yalnız günlüğe yazılır
+    let g = await dene('1');
+    esit(g.filter((x) => x.includes('kurbanaaaa1')).length, 3, 'log modunda gecer');
+    if (!S.log.kayit.warn.some((m) => m.includes('yalniz kayit'))) { throw new Error('gunluk yok'); }
+    // Dosya "enforce" olur: yeniden başlatmadan uygulanır
+    fs.writeFileSync(dosya, JSON.stringify({ ownTopics: 'enforce' }));
+    const ileri = new Date(Date.now() + 5000); fs.utimesSync(dosya, ileri, ileri);
+    S.araci.calismaDosyasiOku();
+    esit(S.araci.ayar.ownTopics, 'enforce', 'dosyadan degisti');
+    await bekleMs(700);   // kanal kilidi boşalsın
+    g = await dene('2');
+    esit(g.filter((x) => x.includes('kurbanaaaa1')).length, 0, 'enforce: baskasinin konusu atilir');
+    esit(g.filter((x) => x.includes('saldirgan1')).sort().join(','), 'chwi/a/5/saldirgan1,chwi/p/saldirgan1,chwi/y/saldirgan1_0', 'kendi konusu gecer');
+    esit(S.araci.tutulan.has('digicbserver/y/kurbanaaaa1_0'), false, 'sahte yol saklanmadi');
+    // Yerel bağlantı (anons, köprü) muaf
+    sk.yerel = true;
+    await bekleMs(700);
+    k.mqtt(yayinPaketi('chwi/a/5/kurbanaaaa1', 'yerel', 0, false, 0));
+    esit((await d.topla(hepsi, 300)).length, 1, 'yerel muaf');
+  });
+
   await sina('yayin hiz siniri: saniyede 120 (fazlasi dusurulur)', async () => {
     const s = await istemci(A.port);
     await mqttBaglan(s, { kimlik: 'hiz-s', kullanici: 'u1', parola: 'p1' });
@@ -1343,6 +1390,190 @@ async function main() {
     await bekleMs(700);
     kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'serbest'), 0, false, 0));
     esit(adlar(await dv.topla(ses, 300)), 'serbest', 'kaldirilinca ses gecer');
+  });
+
+  await sina('canli ceviri metni (t/): yalniz sesi iletilen, kendi kimligiyle, yayin basina bir; susturma, engel, TX/RX kisiti; saklanmaz', async () => {
+    const M = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'M');
+    const anahtar = 'ab'.repeat(32);
+    const temel = { ok: true, protected: ['ULAK'], admins: [{ h: crypto.createHash('sha256').update(anahtar).digest('hex'), nick: 'ULAK', id: 'metinadm001' }] };
+    M.araci.esitUygula(temel);
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const metin = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/t/');
+    const baglan = async (iid, ad, ek) => {
+      const c = await istemci(M.port);
+      const k = yeniKimlik('dcb', iid, ANAHTAR_DCB);
+      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
+      c.mqtt(abonePaketi(5, [['digicbserver/a/19/+', 0], ['digicbserver/t/19/+', 0]]));
+      await c.bekle((e) => e.t === 'SUBACK', 2000);
+      c.mqtt(yayinPaketi(`digicbserver/p/${iid}`, JSON.stringify({ name: ad, ch: 19, md: 0, tx: false }), 0, false, 0));
+      c.ses = (md) => c.mqtt(yayinPaketi(`digicbserver/a/19/${iid}`, Buffer.from([1, md || 0, 1, 2, 3, 4]), 0, false, 0));
+      c.metin = (x, o) => c.mqtt(yayinPaketi(`digicbserver/t/${(o && o.ch) || 19}/${(o && o.id) || iid}`,
+        (o && o.ham) || JSON.stringify({ v: 1, l: 'tr', md: 0, x, ...((o && o.j) || {}) }), 0, (o && o.tut) || false, 0));
+      return c;
+    };
+    const a = await baglan('metinkul001', 'ALI');
+    const b = await baglan('metinkul002', 'VELI');
+    const adm = await baglan('metinadm001', 'ULAK', anahtar);
+    const gelen = async (c, ms) => (await c.topla(metin, ms || 200)).map((e) => JSON.parse(e.yuk).x).join(',');
+    await bekleMs(60);
+    a.metin('sessiz'); esit(await gelen(b), '', 'konusmayanin metni atilir');
+    a.ses();
+    a.metin('mod', { j: { md: 1 } }); a.metin('kanal', { ch: 20 }); a.metin('sahte', { id: 'metinkul002' });
+    a.metin('', {}); a.metin('x'.repeat(601)); a.metin('dil', { j: { l: 'tr<b>' } }); a.metin('', { ham: 'bozuk{' }); a.metin('', { ham: '[1]' });
+    a.metin('', { ham: JSON.stringify({ v: 1, l: 'tr', md: 0, x: 'b', d: 'y'.repeat(5000) }) });
+    esit(await gelen(b), '', 'gecersiz metinler atilir');
+    a.metin('merhaba', { tut: true }); a.metin('ikinci');
+    esit(await gelen(b), 'merhaba', 'yayin basina bir metin');
+    const gec = await istemci(M.port);
+    esit(await mqttBaglan(gec, yeniKimlik('dcb', 'metinkul003', ANAHTAR_DCB)), 0, 'rc gec');
+    gec.mqtt(abonePaketi(5, [['digicbserver/t/19/+', 0]]));
+    esit(await gelen(gec), '', 'metin saklanmaz');
+    // Yeni yayın → yeni metin
+    await bekleMs(1600); a.ses(); a.metin('yeni'); esit(await gelen(b), 'yeni', 'yeni yayinda yeni metin');
+    // Kanal meşgulken iletilmeyen sesin metni de iletilmez
+    await bekleMs(1600); await a.topla(metin, 20); a.ses(); b.ses(); b.metin('mesgul'); esit(await gelen(a), '', 'kilide takilan yayinin metni atilir');
+    // RX kapalı: yalnız yönetici alır
+    await bekleMs(1600); M.araci.esitUygula({ ...temel, chlocks: [[19, 0, 2]] });
+    await adm.topla(metin, 20);
+    a.ses(); a.metin('rx'); const [rb, ra] = await Promise.all([gelen(b), gelen(adm)]);
+    esit(`${rb}|${ra}`, '|rx', 'RX kapali: yalniz yonetici');
+    // TX kapalı: konuştuktan sonra kapanırsa metin de gitmez
+    await bekleMs(1600); M.araci.esitUygula({ ...temel, chlocks: [] }); a.ses(); await bekleMs(40);
+    M.araci.esitUygula({ ...temel, chlocks: [[19, 0, 1]] }); a.metin('tx'); esit(await gelen(b), '', 'TX kapali');
+    // Kanaldan engelli dinleyici almaz, engelli konuşanın metni gitmez
+    await bekleMs(1600); M.araci.esitUygula({ ...temel, chlocks: [], chbans: { metinkul002: [[19, 0, 2, 0]] } });
+    await adm.topla(metin, 20);
+    a.ses(); a.metin('engel'); const [eb, ea] = await Promise.all([gelen(b), gelen(adm)]);
+    esit(`${eb}|${ea}`, '|engel', 'kanaldan engelli metni almaz');
+    // Susturulan
+    await bekleMs(1600); M.araci.esitUygula({ ...temel, chbans: {} }); a.ses(); await bekleMs(40);
+    M.araci.esitUygula({ ...temel, chbans: {}, mutes: { metinkul001: 0 } }); a.metin('sus');
+    esit(await gelen(b), '', 'susturulanin metni atilir');
+  });
+
+  await sina('kanal moderatoru + kanal engeli: yalniz kendi kanal+modunda; engelli duymaz/konusamaz, baska kanalda serbest; susturma sessiz; ustune konus kaydi', async () => {
+    const K = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'K');
+    const modAnahtar = 'c4'.repeat(32);
+    const temel = { ok: true, protected: ['ULAK'], mod_protected: ['KARTAL'], mods: [{ h: crypto.createHash('sha256').update(modAnahtar).digest('hex'),
+      nick: 'KARTAL', id: 'kmmoder0001', p: ['unlatch', 'message', 'talkover'], s: [[17, 0]] }] };
+    K.araci.esitUygula(temel);
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const baglan = async (app, iid, key, ad, ek) => {
+      const c = await istemci(K.port);
+      const k = yeniKimlik(app, iid, key);
+      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
+      c.mqtt(abonePaketi(5, [['digicbserver/a/+/+', 0], [`digicbserver/x/${iid}`, 0], ['digicbserver/k/2', 0]]));
+      await c.bekle((e) => e.t === 'SUBACK', 2000);
+      await c.bekle(liste, 2000);
+      c.yer = (ch, md, ek2) => c.mqtt(yayinPaketi(`digicbserver/p/${iid}`, JSON.stringify({ name: ad, ch, md, tx: false, ...ek2 }), 0, false, 0));
+      c.ses = (ch, md, m) => c.mqtt(yayinPaketi(`digicbserver/a/${ch}/${iid}`, Buffer.concat([Buffer.from([1, md]), Buffer.from(m)]), 0, false, 0));
+      return c;
+    };
+    const liste = (e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/k/2';
+    const sesler = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/a/');
+    const durtme = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/x/');
+    const duyulan = async (c) => (await c.topla(sesler, 250)).map((e) => e.yuk.slice(2)).join(',');
+    const a = await baglan('dcb', 'kmkulla0001', ANAHTAR_DCB, 'ALI');
+    const b = await baglan('dv', 'kmkulla0002', ANAHTAR_DV, 'VELI');
+    const m = await baglan('dcb', 'kmmoder0001', ANAHTAR_DCB, 'KARTAL', modAnahtar);
+    a.yer(17, 0); b.yer(20, 0); m.yer(17, 0);
+    await bekleMs(60);
+    // 1) Dürtme yalnız kendi kanalındakine
+    m.mqtt(yayinPaketi('digicbserver/x/kmkulla0002', 'u', 0, false, 0));
+    esit((await b.topla(durtme, 250)).length, 0, 'baska kanaldaki dusurulemez');
+    b.yer(17, 1); await bekleMs(40);
+    m.mqtt(yayinPaketi('digicbserver/x/kmkulla0002', 'u', 0, false, 0));
+    esit((await b.topla(durtme, 250)).length, 0, 'ayni kanal baska mod: dusurulemez');
+    m.mqtt(yayinPaketi('digicbserver/x/kmkulla0001', 'u', 0, false, 0));
+    esit((await a.bekle(durtme, 2000)).yuk, 'u', 'kendi kanalindaki dusurulur');
+    m.mqtt(yayinPaketi('digicbserver/x/kmkulla0001', 'k', 0, false, 0));
+    await bekleMs(80);
+    esit(a.kapandi, false, 'kanal moderatoru baglanti kesemez');
+    // 2) Üstüne konuş yalnız kendi kanalında; kayda düşer
+    m.yer(17, 0, { ovr: true }); await bekleMs(1700);
+    a.ses(20, 0, 'a20'); await bekleMs(40); m.ses(20, 0, 'm20');
+    esit(await duyulan(b), 'a20', 'baska kanalda ustune konusamaz');
+    await bekleMs(800);
+    a.ses(17, 0, 'a17'); await bekleMs(40); m.ses(17, 0, 'm17');
+    esit(await duyulan(b), 'a17,m17', 'kendi kanalinda ustune konusur');
+    const u = K.araci.web.ustuneTeslim;
+    esit(`${u.length},${u[0] && u[0].id},${u[0] && u[0].ch},${u[0] && u[0].md},${u[0] && u[0].mod}`, '1,kmkulla0001,17,0,KARTAL', 'ustune konus kaydi');
+    // 3) Engel: 17 FM'de konuşamaz + duymaz, kısıt bandı yalnız ona; 20 FM ve 17 AM serbest
+    await bekleMs(1700);
+    await a.topla(durtme, 20); await a.topla(sesler, 20); await m.topla(sesler, 20);
+    K.araci.esitUygula({ ...temel, chbans: { kmkulla0001: [[17, 0, 2, 0], [99, 0, 2, 0]] } });
+    esit((await a.bekle(liste, 2000)).yuk, '{"l":[[17,0,3]]}', 'kisiye ozel kisit listesi');
+    esit((await b.topla(liste, 150)).length, 0, 'digerlerine gitmez');
+    a.ses(17, 0, 'yasak'); await bekleMs(30); a.ses(17, 1, 'am'); a.ses(20, 0, 'yirmi');
+    esit(await duyulan(b), 'am,yirmi', 'engelli yalniz 17 FM de konusamaz');
+    esit((await a.bekle(durtme, 2000)).yuk, 'u', 'engellide mandal duser');
+    await bekleMs(700);
+    await a.topla(sesler, 20);   // kendi sesinin kopyaları
+    b.ses(17, 0, 'b17'); b.ses(20, 0, 'b20');
+    esit(await duyulan(a), 'b20', 'engelli 17 FM i duymaz, 20 yi duyar');
+    // 4) Yeniden bağlanınca / alan gelmeyince sürer; süresi dolunca kalkar ve bant silinir
+    K.araci.esitUygula({ ...temel });
+    esit(K.araci.web.kanalEngel.size, 1, 'alan yoksa korunur');
+    K.araci.esitUygula({ ...temel, chbans: { kmkulla0001: [[17, 0, 2, Math.floor(Date.now() / 1000) - 5]] } });
+    esit((await a.bekle(liste, 2000)).yuk, '{"l":[]}', 'suresi dolunca bant kalkar');
+    // 5) Kanal susturması: sessiz, dürtme ve bant yok, duymaya devam eder
+    K.araci.esitUygula({ ...temel, chbans: { kmkulla0001: [[17, 0, 1, 0]] } });
+    await bekleMs(700);
+    await b.topla(sesler, 20);
+    a.ses(17, 0, 'sus'); await bekleMs(30); a.ses(20, 0, 'serbest');
+    esit(await duyulan(b), 'serbest', 'susturma yalniz o kanalda');
+    esit((await a.topla(durtme, 150)).length + (await a.topla(liste, 50)).length, 0, 'susturma bildirilmez');
+    await bekleMs(700);
+    await a.topla(sesler, 20);
+    b.ses(17, 0, 'duyar');
+    esit(await duyulan(a), 'duyar', 'susturulan duymaya devam eder');
+    // 6) Bozuk yetki alanı = hiçbir kanal; moderatörün kendisi engellenemez
+    K.araci.esitUygula({ ...temel, mods: [{ ...temel.mods[0], s: 'bozuk' }], chbans: { kmmoder0001: [[17, 0, 2, 0]] } });
+    await bekleMs(100);
+    esit(K.araci.kapsamda(K.araci.moderator(Array.from(K.araci.istemciler).find((c) => c.iid === 'kmmoder0001')), 17, 0), false, 'bozuk alan yetki vermez');
+    await b.topla(sesler, 700);
+    m.ses(17, 0, 'mod');
+    esit(await duyulan(b), 'mod', 'moderator engelden muaf');
+  });
+
+  await sina('eski surum kapisi calisma dosyasindan: kapaninca eski duser + rc 5, imzali etkilenmez, acilinca yine baglanir', async () => {
+    const dosya = path.join(os.tmpdir(), `cb-kapi-${process.pid}.json`);
+    fs.writeFileSync(dosya, JSON.stringify({ ownTopics: 'enforce', legacy: true }));
+    const T = await sunucuKur({ cb: { legacy: true, runtimeFile: dosya, appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'T');
+    const ortak = (iid) => ({ kimlik: `chwi-${iid}`, kullanici: 'dvcb', parola: 'dvcb-27MHz' });
+    const yaz = (legacy, dk) => {
+      fs.writeFileSync(dosya, JSON.stringify({ ownTopics: 'enforce', legacy }));
+      fs.utimesSync(dosya, new Date(), new Date(Date.now() + dk * 1000));
+      T.araci.calismaDosyasiOku();
+    };
+    const e = await istemci(T.port); esit(await mqttBaglan(e, ortak('kapieski0001')), 0, 'acikken eski baglanir');
+    const d = await istemci(T.port); esit(await mqttBaglan(d, yeniKimlik('dcb', 'kapiyeni0001', ANAHTAR_DCB)), 0, 'imzali');
+    yaz(false, 5);
+    await new Promise((r) => setTimeout(r, 1500));
+    esit(`${e.kapandi},${d.kapandi}`, 'true,false', 'kapaninca yalniz eski duser');
+    const e2 = await istemci(T.port); esit(await mqttBaglan(e2, ortak('kapieski0002')), 5, 'kapaliyken rc 5');
+    const v = await istemci(T.port); esit(await mqttBaglan(v, yeniKimlik('dv', 'kapiyeni0002', ANAHTAR_DV)), 0, 'Digi Voice imzali baglanir');
+    yaz(true, 10);
+    const e3 = await istemci(T.port); esit(await mqttBaglan(e3, ortak('kapieski0003')), 0, 'yeniden acilinca baglanir');
+    fs.unlinkSync(dosya);
+  });
+
+  await sina('rozet listesi: k/2 yukunde r, degisince hemen dagitilir, kisisel engel listesinde de var, eski web de yok', async () => {
+    const R = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'R');
+    const c = await istemci(R.port);
+    esit(await mqttBaglan(c, yeniKimlik('dv', 'rozetkul0001', ANAHTAR_DV)), 0, 'rc');
+    const k2 = (e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/k/2';
+    c.mqtt(abonePaketi(5, [['digicbserver/k/2', 0]]));
+    esit((await c.bekle(k2, 2000)).yuk, '{"l":[]}', 'rol yokken eski bicim');
+    const w = (m, ek) => R.araci.esitUygula({ ok: true, chlocks: [], roles: { a: ['ULAK'], m }, ...ek });
+    w({ KARTAL: '' });
+    esit((await c.bekle(k2, 2000)).yuk, '{"l":[],"r":{"a":["ULAK"],"m":{"KARTAL":""}}}', 'SupMod');
+    w({ KARTAL: '' });
+    esit((await c.topla(k2, 200)).length, 0, 'degismediyse gonderilmez');
+    w({ KARTAL: '17' });
+    esit((await c.bekle(k2, 2000)).yuk, '{"l":[],"r":{"a":["ULAK"],"m":{"KARTAL":"17"}}}', 'kanal moderatoru oldu');
+    w({ KARTAL: '17' }, { chbans: { rozetkul0001: [[17, 0, 2, 0]] } });
+    esit((await c.bekle(k2, 2000)).yuk, '{"l":[[17,0,3]],"r":{"a":["ULAK"],"m":{"KARTAL":"17"}}}', 'kisisel listede de');
   });
 
   await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {

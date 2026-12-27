@@ -57,6 +57,9 @@
  *   • QoS2 desteklenmez: QoS2 yayın gelirse bağlantı protokol hatasıyla kapatılır.
  *   • Oturumlar kalıcı değildir: cleanSession=0 istense bile session-present
  *     her zaman 0 döner, abonelikler yeniden bağlanmada yeniden kurulur.
+ *   • Canlı çeviri metni "digicbserver/t/<kanal>/<gönderen>": yalnız sesi az önce o kanal + modda iletilen istemciden,
+ *     yayın başına bir kez, yalnız kendi kimliğiyle; susturma, kanal engeli ve kanal kısıtlaması sesteki gibi uygulanır.
+ *     Saklanmaz, günlüğe metin yazılmaz.
  *   • Digi CB etkileşimleri "digicbserver/e/<hedef>/<gönderen>" yalnız gönderenin kendi kimliğiyle
  *     (istemci kimliği "digicbserver-<kurulum>"), en çok 512 bayt ve saniyede bir iletilir.
  *   • Yalnızca "digicbserver/" öneki altındaki konular iletilir. Diğer konular yok
@@ -91,13 +94,19 @@
  *     'm': message) ve yalnız normal kullanıcıya (yöneticiye / başka moderatöre değil). Moderatörde
  *     üstüne konuş ve özel oda YOKTUR. Kimliği ve konuları başka bağlantıdan kullanılamaz.
  *   • mutes ({"<kurulum>": bitiş unix sn | 0 = süresiz}): SUSTURMA. Kişi bağlı kalır, dinler, PTT'ye basar; ama sesi
- *     (SSTV dahil) ve Digi CB etkileşimleri (digicbserver/e/) SESSİZCE atılır, kanal kilidini almaz. Presence'ındaki
+ *     (SSTV dahil), canlı çeviri metni (digicbserver/t/) ve Digi CB etkileşimleri (digicbserver/e/) SESSİZCE atılır, kanal kilidini almaz. Presence'ındaki
  *     tx/sst/ovr/brk diğer abonelere gizlenir (kendisine aslı gider): kimse onu "yayında" görmez, kendisi de bir şey fark etmez.
  *     Yönetici / moderatör susturulamaz. Hiçbir dürtme gönderilmez.
  *   • chlocks ([[kanal 1-80, mod 0-4 (FM, AM, USB, LSB, CW), bayrak], …]): KANAL KISITLAMASI. Bayrak bitleri:
  *     1 = TX'e kapalı (o kanal + modda ses kabul edilmez; gönderene 'u' dürtmesi gider, mandalı düşer),
  *     2 = RX'e kapalı (o kanal + moddaki ses yalnız yöneticilere iletilir),
  *     4 = AFAD anonsu muaf (anons kimliği kapalı kanalda da konuşur ve herkese iletilir).
+ *   • mods[].s ([[kanal, mod], …]): KANAL MODERATÖRÜ — "digicbserver/x" dürtmesi ve üstüne konuş yalnız hedef / kanal bu
+ *     kanal + modlardaysa geçerlidir. Alan yoksa moderatör bütün kanallarda yetkilidir.
+ *   • chbans ({"<kurulum>": [[kanal, mod, tür, bitiş unix sn | 0], …]}): KANAL ENGELİ, yalnız o kanal + modda.
+ *     tür 1 = susturma (sesi sessizce atılır, bildirilmez) · 2 = engel (konuşamaz ve duymaz; kısıt listesi
+ *     "digicbserver/k/2" bu kişiye engelli kanalları TX + RX kapalı gösterir). Yönetici / moderatör / anons muaf.
+ *     İstek gövdesinde feat:["chban"] bu desteği bildirir; talkover:[…] moderatörün kestiği yayınları işlem kaydına yollar.
  *     Mod, ses paketinin [1]. baytından okunur. Yönetici (korumalı ad) her ikisinden muaftır; moderatör değildir.
  *     Özel odalara uygulanmaz. Liste "digicbserver/k/2" konusuna abone olan istemciye {"l":[[kanal,mod,bayrak],…]}
  *     olarak hemen, sonra her değişiklikte gönderilir (uygulama PTT'yi kendisi engeller, kullanıcıya gösterir).
@@ -218,12 +227,22 @@ const TIKANMA_KES = 4 * 1024 * 1024;  // yazma tamponu bu kadar biriken (okumaya
 const ADAY_SEVIYE_MAKS = 6;           // abone dizini: bundan derin konular tek tek eşleştirilir
 const ADAY_ONBELLEK_MAKS = 4096;
 const SES_YUK_MAKS = 4096;            // ses (a/) paketi en çok bu kadar bayt: gerçek paket birkaç yüz bayttır (60 ms Opus)
+const METIN_YUK_MAKS = 4096;          // canlı çeviri metni (t/) en çok bu kadar bayt
+const METIN_KARAKTER_MAKS = 600;      // metnin kendisi en çok bu kadar UTF-16 birimi (uygulamadaki sınır)
+const METIN_SURE_MS = 30000;          // metin, konuşmanın bitişinden en çok bu kadar sonra kabul edilir
 const TUT_GONDERIM_MAKS = 16 * 1024 * 1024;   // jokerli abonelikte istemci başına tutulan mesaj gönderimi (pencere başına)
 const TUT_GONDERIM_PENCERE_MS = 10000;
 // Sunucu tarafı yayın süresi sınırı (TOT): uygulamadaki en uzun süreli seçenek 600 sn'dir; sınır uygulamada
 // denetlendiğinden değiştirilmiş bir istemci kanalı saatlerce tutabilir. Kesintisiz yayın bu süreyi aşarsa ses
 // atılır (kanal kilidi boşalır) ve kısa bir bekleme uygulanır. Yönetici, acil anons, yerel bağlantı ve özel
 // odalar muaftır. cb.maxTxSec ile değiştirilir (0 = kapalı).
+// Konu sahipliği: bir bağlantı presence (p/), ses (a/) ve yol durumu (y/) konularına yalnız KENDİ kurulum
+// kimliğiyle yayın yapabilir; yoksa uygulama anahtarını ele geçiren biri başkası adına konuşur, onun durumunu
+// siler ya da sahte yol uyarısı bırakır. cb.ownTopics: "enforce" (varsayılan) | "log" (yalnız günlüğe yaz) | "off".
+// cb.runtimeFile verilirse bu JSON dosyasındaki {"ownTopics": "..."} değeri yeniden başlatmadan geçerli olur.
+const SAHIPLIK_MODLARI = ['enforce', 'log', 'off'];
+const SAHIPLIK_LOG_MS = 60000;
+const CALISMA_DOSYA_MS = 10000;
 const TOT_VARSAYILAN_SN = 620;
 const TOT_BEKLEME_MS = 10000;
 const TLS_YENILE_MS = 10 * 60 * 1000;   // sertifika dosyası bu aralıkla yoklanır
@@ -277,6 +296,8 @@ function okuAyar(cfg, log) {
 
   const ayar = {
     enabled: c.enabled !== false,
+    ownTopics: SAHIPLIK_MODLARI.includes(c.ownTopics) ? c.ownTopics : 'enforce',
+    runtimeFile: typeof c.runtimeFile === 'string' && c.runtimeFile ? c.runtimeFile : null,
     totMs: Number.isFinite(Number(c.maxTxSec)) && Number(c.maxTxSec) >= 0 && c.maxTxSec !== null && c.maxTxSec !== ''
       ? Math.floor(Number(c.maxTxSec)) * 1000 : TOT_VARSAYILAN_SN * 1000,
     user: String(c.user || VARSAYILAN_KULLANICI),
@@ -624,10 +645,13 @@ class CbAraci {
       kesilen: new Map(),                 // kurulum -> bitiş zamanı (ms): yönetici kesti, KESIK_BEKLEME_MS bağlanamaz
       sessiz: new Map(),                  // kurulum -> bitiş zamanı (ms, 0 = süresiz): SUSTURULAN (sesi sessizce atılır)
       kisit: new Map(),                   // kanal * 8 + mod -> bayrak (KISIT_TX | KISIT_RX | KISIT_AFAD): KANAL KISITLAMASI
+      roller: undefined,                  // rozet listesi {a:[yönetici], m:{moderatör: kanal|''}}: k/2 yükünde "r" (eski uygulamalar yok sayar)
       kisitYuk: '{"l":[]}',               // "digicbserver/k/2" abonelerine giden liste
       // KANAL UYARISI: oto = otomatik açık, esik = görüşme süresi eşiği (ms), ozel = kanal * 8 + mod -> tür,
       // ozelKanal = herhangi bir modda özel olan kanallar, kacin = önerilmeyecek kanallar (geçit)
       uyari: { oto: false, esik: 5 * 60 * 1000, ozel: new Map(), ozelKanal: new Set(), kacin: new Set() },
+      kanalEngel: new Map(),              // kurulum -> Map(kanal * 8 + mod -> { sus, eng }: bitiş ms | 0 süresiz | undefined yok)
+      ustuneTeslim: [],                   // moderatörün üstüne konuşup kestiği yayınlar (işlem kaydı)
       uyariTeslim: [],                    // gönderilen uyarılar (sonraki eşitlemede web'e bildirilir)
     };
     /** kanal * 8 + mod -> { bas: görüşmenin başı, son: son ses, kisiler: Map(kurulum -> son ses), otoSon, elSon } */
@@ -635,9 +659,16 @@ class CbAraci {
     this.konusmaSupur = 0;
     /** yay() sırasında: ses yalnız yöneticilere iletilir (RX'e kapalı kanal + mod) */
     this.yalnizYonetici = false;
+    /** yay() sırasında: sesin kanal * 8 + mod'u (o kanaldan engellenen alıcılara iletilmez); yoksa -1 */
+    this.sesKonum = -1;
   }
 
   basla() {
+    this.calismaDosyasiOku();
+    if (this.ayar.runtimeFile) {
+      this.calismaTimer = setInterval(() => this.calismaDosyasiOku(), CALISMA_DOSYA_MS);
+      if (this.calismaTimer.unref) { this.calismaTimer.unref(); }
+    }
     this.supurTimer = setInterval(() => this.supur(), SUPUR_MS);
     if (this.supurTimer.unref) { this.supurTimer.unref(); }
     if (this.ayar.webSync) {
@@ -669,11 +700,64 @@ class CbAraci {
    * "Üstüne konuş": c, konuşan k'nin yayınını kesebilir mi? Yönetici: yönetici / korumalı ad / anons dışında herkesi.
    * `talkover` izinli moderatör: yalnız normal kullanıcıyı (yönetici, moderatör ve korunan adlar kesilmez).
    */
-  ustuneYetkili(c, k) {
+  ustuneYetkili(c, k, kanal = null, md = null) {
     if (k.app === ANONS_UYGULAMA || this.yonetici(k)) { return false; }
     if (this.yonetici(c)) { return !(k.ad && this.web.korunan.has(adIskeleti(k.ad))); }
     const m = this.moderator(c);
-    return !!m && m.p.has('talkover') && !this.moderator(k) && !this.korunanAd(k.ad);
+    return !!m && m.p.has('talkover') && this.kapsamda(m, kanal, md) && !this.moderator(k) && !this.korunanAd(k.ad);
+  }
+
+  /** Moderatör bu kanal + modda yetkili mi? Alanı olmayan (tüm uygulama) moderatör her yerde. */
+  kapsamda(m, kanal, md) {
+    return !m.s || m.s.has(Number(kanal) * 8 + Number(md));
+  }
+
+  /**
+   * Kanal engeli: istemci bu kanal + modda 'sus' (susturulmuş) ya da 'eng' (engelli) mi? Yoksa null.
+   * Yönetici / moderatör / anons hiçbir zaman.
+   */
+  kanalEngeli(c, konum) {
+    if (!c.iid || this.web.kanalEngel.size === 0) { return null; }
+    const m = this.web.kanalEngel.get(c.iid);
+    const e = m && m.get(konum);
+    if (!e) { return null; }
+    const simdi = Date.now();
+    const etkin = (t) => t !== undefined && (t === 0 || simdi < t);
+    const tur = etkin(e.eng) ? 'eng' : (etkin(e.sus) ? 'sus' : null);
+    if (tur === null || c.app === ANONS_UYGULAMA || this.yonetici(c) || this.moderator(c)) { return null; }
+    return tur;
+  }
+
+  /** Presence'taki TX diğerlerinden gizlenir mi: genel susturma ya da bulunduğu kanal + modda susturma / engel. */
+  txGizli(c) {
+    return this.susturuldu(c) || (c.kanal !== null && c.kanal !== undefined && Number.isInteger(c.mod)
+      && this.kanalEngeli(c, Number(c.kanal) * 8 + c.mod) !== null);
+  }
+
+  /** İstemciye giden kısıt listesi: genel liste + (varsa) kişinin engellendiği kanallar. */
+  kisitListesi(c) {
+    const m = c.iid ? this.web.kanalEngel.get(c.iid) : null;
+    if (!m) { return this.web.kisitYuk; }
+    const l = new Map(this.web.kisit);
+    let ek = false;
+    for (const k of m.keys()) {
+      if (this.kanalEngeli(c, k) !== 'eng') { continue; }
+      l.set(k, KISIT_TX | KISIT_RX);
+      ek = true;
+    }
+    return ek ? this.kisitMetni(l) : this.web.kisitYuk;
+  }
+
+  /** "digicbserver/k/2" yükü: kısıtlar + (web gönderiyorsa) rozet listesi. */
+  kisitMetni(m) {
+    return JSON.stringify({ l: Array.from(m).sort((a, b) => a[0] - b[0]).map(([k, f]) => [k >> 3, k & 7, f]), r: this.web.roller });
+  }
+
+  /** Kişiye özel kısıt listesi değişen abonelere yeniden gönderilir (engel başladı / kalktı / süresi doldu). */
+  kisitTazele() {
+    for (const alici of this.alicilar(KISIT_FILTRE).keys()) {
+      if (alici.kisitSon !== undefined && alici.kisitSon !== this.kisitListesi(alici)) { this.kisitGonder(alici); }
+    }
   }
 
   /** İstemci şu an susturulmuş mu? Yönetici / moderatör / anons hiçbir zaman. */
@@ -687,8 +771,10 @@ class CbAraci {
   /** Kanal kısıtlaması listesini "digicbserver/k/2" abonesine gönderir. */
   kisitGonder(c) {
     if (!c.baglandi || c.kapali) { return; }
+    const liste = this.kisitListesi(c);
+    c.kisitSon = liste;
     this.gonderSoket(c, wsKare(0x2, mqttPaket(0x30, Buffer.concat([mqttDizgi(this.disaCevir(c, KISIT_FILTRE)),
-      Buffer.from(this.web.kisitYuk, 'utf8')]))));
+      Buffer.from(liste, 'utf8')]))));
   }
 
   /* ── Kanal uyarısı ─────────────────────────────────────────────────── */
@@ -828,7 +914,7 @@ class CbAraci {
   presenceYenile(c) {
     const p = c.sonPresence;
     if (!p || c.kapali) { return; }
-    this.yay(p.konu, this.susturuldu(c) ? presenceGizle(p.yuk) : p.yuk, p.qos, p.tut, c);
+    this.yay(p.konu, this.txGizli(c) ? presenceGizle(p.yuk) : p.yuk, p.qos, p.tut, c);
   }
 
   /** Ad şu an korunan bir ad mı (yönetici ya da moderatör)? Moderatör dürtmesinde hedef olamaz. */
@@ -863,6 +949,47 @@ class CbAraci {
   }
 
   /** Bu kurulum kimliğiyle bağlı, doğrulanmış yönetici/moderatör istemcisi var mı (kendisi hariç)? */
+  /** Başkasının konusuna yayın: moda göre geçer (true) ya da atılır (false). Yerel bağlantı ve anons muaftır. */
+  sahiplikGecer(c, konu) {
+    if (c.yerel || c.app === ANONS_UYGULAMA) { return true; }
+    const mod = this.ayar.ownTopics;
+    if (mod === 'off') { return true; }
+    this.sayac.sahipDusen = (this.sayac.sahipDusen || 0) + 1;
+    const simdi = Date.now();
+    if (simdi - (c.sahipLog || 0) > SAHIPLIK_LOG_MS) {
+      c.sahipLog = simdi;
+      this.log.warn(`CB: baskasinin konusuna yayin ${mod === 'enforce' ? 'atildi' : '(yalniz kayit)'} ${c.kimlik || c.id} (${c.ip}) -> ${konu.split('/').slice(0, 2).join('/')}/…`);
+    }
+    if (mod !== 'enforce') { return true; }
+    c.dusen += 1;
+    return false;
+  }
+
+  /** cb.runtimeFile: yeniden başlatmadan değişen ayarlar (şimdilik yalnız ownTopics). */
+  calismaDosyasiOku() {
+    const yol = this.ayar.runtimeFile;
+    if (!yol) { return; }
+    let damga = null;
+    try { damga = fs.statSync(yol).mtimeMs; } catch (err) { return; }
+    if (damga === this.calismaDamga) { return; }
+    this.calismaDamga = damga;
+    try {
+      const j = JSON.parse(fs.readFileSync(yol, 'utf8'));
+      if (j && SAHIPLIK_MODLARI.includes(j.ownTopics) && j.ownTopics !== this.ayar.ownTopics) {
+        this.ayar.ownTopics = j.ownTopics;
+        this.log.info(`CB: konu sahipligi modu: ${j.ownTopics}`);
+      }
+      // Eski sürüm (ortak parola) kapısı: true açık, false kapalı. Yeniden başlatmadan değişir; kapanınca bağlı eski
+      // sürümler bir sonraki süpürmede (1 sn) düşer. Alan yoksa config.json'daki cb.legacy geçerlidir.
+      if (j && typeof j.legacy === 'boolean' && j.legacy !== this.ayar.legacy) {
+        this.ayar.legacy = j.legacy;
+        this.log.info(`CB: eski surum kapisi ${j.legacy ? 'ACIK' : 'KAPALI (yalniz imzali Digi CB / Digi Voice)'}`);
+      }
+    } catch (err) {
+      this.log.warn(`CB: calisma dosyasi okunamadi: ${err.message}`);
+    }
+  }
+
   yoneticiSahibi(id, haric) {
     const c = this.kimlikler.get(`digicbserver-${id}`);
     return c && c !== haric && !c.kapali && (this.yonetici(c) || this.moderator(c)) ? c : null;
@@ -1077,6 +1204,7 @@ class CbAraci {
     let bitti = false;
     let teslim = [];
     let uyariTeslim = [];
+    let ustuneTeslim = [];
     let istek = null;
     let sinir = null;
     const son = (veri) => {
@@ -1089,6 +1217,7 @@ class CbAraci {
       } else {
         // Başarısız eşitleme: gönderilemeyen teslim onayları kaybolmasın, sonraki istekte yeniden gider.
         if (teslim.length) { this.web.adTeslim = teslim.concat(this.web.adTeslim).slice(-TESLIM_MAKS); }
+        if (ustuneTeslim.length) { this.web.ustuneTeslim = ustuneTeslim.concat(this.web.ustuneTeslim).slice(-TESLIM_MAKS); }
         if (uyariTeslim.length) { this.web.uyariTeslim = uyariTeslim.concat(this.web.uyariTeslim).slice(-TESLIM_MAKS); }
       }
     };
@@ -1110,11 +1239,13 @@ class CbAraci {
         const y = this.yonetici(c);
         const m = this.moderator(c);
         liste.push({ id: c.iid || '', cid: String(c.kimlik || '').slice(0, 64), nick: c.ad || '', ip: c.ip || '',
-          ch: c.kanal, tx: c.tx === true, app: c.app || '', admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
+          ch: c.kanal, md: Number.isInteger(c.mod) ? c.mod : null, tx: c.tx === true, app: c.app || '', admin: y ? y.nick : null, mod: m ? m.nick : null, since: Math.floor(c.kurulan / 1000) });
       }
       teslim = this.web.adTeslim.splice(0);
       uyariTeslim = this.web.uyariTeslim.splice(0);
-      const gonderilen = { clients: liste };
+      ustuneTeslim = this.web.ustuneTeslim.splice(0);
+      const gonderilen = { feat: ['chban'], clients: liste };
+      if (ustuneTeslim.length) { gonderilen.talkover = ustuneTeslim; }
       if (teslim.length) { gonderilen.rename_done = teslim; }
       if (uyariTeslim.length) { gonderilen.chnotice_done = uyariTeslim; }
       const govde = Buffer.from(JSON.stringify(gonderilen), 'utf8');
@@ -1167,7 +1298,7 @@ class CbAraci {
     const w = this.ayar.webSync;
     if (!w || !w.cacheFile || this.web.onbellekYukleniyor) { return; }
     const kalici = { ok: true, blocks: j.blocks, protected: j.protected, admins: j.admins,
-      mod_protected: j.mod_protected, mods: j.mods, mutes: j.mutes, chlocks: j.chlocks };
+      mod_protected: j.mod_protected, mods: j.mods, mutes: j.mutes, chlocks: j.chlocks, chbans: j.chbans, roles: j.roles };
     if (j.chnotice && typeof j.chnotice === 'object' && !Array.isArray(j.chnotice)) {
       const { send, ...kalan } = j.chnotice;
       kalici.chnotice = kalan;
@@ -1221,7 +1352,10 @@ class CbAraci {
       const mod = new Map();
       for (const m of Array.isArray(j.mods) ? j.mods : []) {
         if (m && typeof m.h === 'string' && typeof m.id === 'string') {
-          mod.set(m.h, { nick: String(m.nick || ''), id: m.id, p: new Set(dizi(m.p)) });
+          // s: yetki alanı. Alan varsa ama bozuksa hiçbir kanalda yetkili sayılmaz.
+          const s = m.s === undefined || m.s === null ? null
+            : new Set((Array.isArray(m.s) ? m.s : []).filter((r) => Array.isArray(r)).map((r) => Number(r[0]) * 8 + Number(r[1])));
+          mod.set(m.h, { nick: String(m.nick || ''), id: m.id, p: new Set(dizi(m.p)), s });
         }
       }
       this.web.modlar = mod;
@@ -1237,9 +1371,19 @@ class CbAraci {
           if (!c.baglandi || c.kapali) { continue; }
           const simdi = this.susturuldu(c);
           if (simdi !== onceki.has(c)) {
-            this.log.info(`CB: ${simdi ? 'susturuldu' : 'susturma kalkti'} ${c.kimlik}`);
-            if (c.tx || c.sstv) { this.presenceYenile(c); }
+            this.log.info(`CB: ${simdi ? 'susturuldu' : 'susturma kalkti'} ${c.kimlik}`);   // presence aşağıda (txGizli) yenilenir
           }
+        }
+      }
+      // Rozet listesi (yönetici / moderatör / SupMod): değişince k/2 abonelerine hemen dağıtılır
+      if (j.roles && typeof j.roles === 'object' && Array.isArray(j.roles.a) && j.roles.m && typeof j.roles.m === 'object') {
+        const rm = {};
+        for (const [ad, v] of Object.entries(Array.isArray(j.roles.m) ? {} : j.roles.m).slice(0, 500)) { rm[String(ad).slice(0, 40)] = String(v).slice(0, 12); }
+        const yeni = { a: j.roles.a.slice(0, 100).map((x) => String(x).slice(0, 40)), m: rm };
+        if (JSON.stringify(yeni) !== JSON.stringify(this.web.roller)) {
+          this.web.roller = yeni;
+          this.log.info(`CB: rozet listesi guncellendi (${yeni.a.length} yonetici, ${Object.keys(rm).length} moderator)`);
+          if (!Array.isArray(j.chlocks)) { this.web.kisitYuk = this.kisitMetni(this.web.kisit); for (const alici of this.alicilar(KISIT_FILTRE).keys()) { this.kisitGonder(alici); } }
         }
       }
       // Kanal kısıtlaması: alan yoksa (eski web) önceki liste korunur
@@ -1253,12 +1397,43 @@ class CbAraci {
           if (Number.isInteger(ch) && ch >= 1 && ch <= 80 && Number.isInteger(md) && md >= 0 && md <= 4
               && (f & (KISIT_TX | KISIT_RX)) !== 0) { ks.set(ch * 8 + md, f); }
         }
-        const yeni = JSON.stringify({ l: Array.from(ks).sort((a, b) => a[0] - b[0]).map(([k, f]) => [k >> 3, k & 7, f]) });
         this.web.kisit = ks;
+        const yeni = this.kisitMetni(ks);
         if (yeni !== this.web.kisitYuk) {
           this.web.kisitYuk = yeni;
           this.log.info(`CB: kanal kisitlamasi guncellendi (${ks.size} kanal+mod)`);
           for (const alici of this.alicilar(KISIT_FILTRE).keys()) { this.kisitGonder(alici); }
+        }
+      }
+      // Kanal engeli: alan yoksa (eski web) önceki liste korunur
+      if (j.chbans && typeof j.chbans === 'object' && !Array.isArray(j.chbans)) {
+        const ke = new Map();
+        for (const [id, l] of Object.entries(j.chbans)) {
+          if (!/^[A-Za-z0-9_-]{8,64}$/.test(id) || !Array.isArray(l)) { continue; }
+          const m = new Map();
+          for (const r of l) {
+            if (!Array.isArray(r)) { continue; }
+            const [ch, md, tur, bitis] = r.map(Number);
+            if (!Number.isInteger(ch) || ch < 1 || ch > 80 || !Number.isInteger(md) || md < 0 || md > 4
+                || (tur !== 1 && tur !== 2) || !Number.isFinite(bitis)) { continue; }
+            const e = m.get(ch * 8 + md) || {};
+            const ad = tur === 1 ? 'sus' : 'eng';
+            const t = bitis > 0 ? bitis * 1000 : 0;
+            if (e[ad] === undefined || (e[ad] !== 0 && (t === 0 || t > e[ad]))) { e[ad] = t; }   // en uzunu geçerli
+            m.set(ch * 8 + md, e);
+          }
+          if (m.size) { ke.set(id, m); }
+        }
+        this.web.kanalEngel = ke;
+      }
+      // Süresi dolan / yeni başlayan kanal engeli: kişinin kısıt bandı ve diğerlerine görünen TX'i güncellenir
+      this.kisitTazele();
+      for (const c of this.istemciler) {
+        if (!c.baglandi || c.kapali) { continue; }
+        const g = this.txGizli(c);
+        if (g !== (c.txGizliSon === true)) {
+          c.txGizliSon = g;
+          if (c.tx || c.sstv) { this.presenceYenile(c); }
         }
       }
       // Kanal uyarısı: alan yoksa (eski web) önceki ayar korunur
@@ -1723,7 +1898,7 @@ class CbAraci {
       if (vasiyet) {
         const vs = konuSahibi(vasiyet.konu);
         // k/ (yetenek, kanal kısıtlaması) ve n/ (kanal uyarısı) yalnız broker'dan çıkar: vasiyetle de yazılamaz.
-        if (/^digicbserver\/(x|oz|e|k|n)\//.test(vasiyet.konu) || seviyeSayisi(vasiyet.konu) > ADAY_SEVIYE_MAKS
+        if (/^digicbserver\/(x|oz|e|k|n|t)\//.test(vasiyet.konu) || seviyeSayisi(vasiyet.konu) > ADAY_SEVIYE_MAKS
             || (vs && c.iid && vs.id !== c.iid)) {
           this.log.warn(`CB: izinsiz vasiyet konusu yok sayildi ${kimlik.s} (${c.ip})`);
           vasiyet = null;
@@ -1849,8 +2024,12 @@ class CbAraci {
         if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       } else {
         this.yalnizYonetici = c.rxKapali === true;
+        this.sesKonum = this.web.kanalEngel.size > 0 && yuk.length > 1 && icKonu.startsWith(`${ONEK}a/`) && ozelOda(icKonu) === null
+          ? Number(icKonu.split('/')[2]) * 8 + yuk[1] : -1;
+        // Canlı çeviri metni: kanaldan engelli olan sesi duymadığı gibi metnini de almaz.
+        if (icKonu.startsWith(`${ONEK}t/`) && this.web.kanalEngel.size > 0) { this.sesKonum = c.metinKonum; }
         this.tutYazan = c;
-        try { this.yay(icKonu, yuk, qos, tut, null, null, c.yayinTazeleme); } finally { this.yalnizYonetici = false; this.tutYazan = null; }
+        try { this.yay(icKonu, yuk, qos, tut, null, null, c.yayinTazeleme); } finally { this.yalnizYonetici = false; this.sesKonum = -1; this.tutYazan = null; }
         if (c.seyrekAday && !c.yayinTazeleme) { c.sonSeyrek = c.seyrekAday; }
       }
     }
@@ -1891,6 +2070,7 @@ class CbAraci {
         for (const h of Array.from(this.istemciler)) {
           if (h.iid !== hedef || !h.baglandi || h.kapali) { continue; }
           if (this.korunanAd(h.ad) || this.yonetici(h) || this.moderator(h)) { continue; }
+          if (!this.kapsamda(mod, h.kanal, h.mod)) { continue; }   // kanal moderatörü: hedef kendi kanalında değil
           if (tur === 'm') { this.durt(h, 'm'); } else if (tur === 'u') { this.dusur(h); } else { this.kesDurt(h, 'moderator-kesti'); }
         }
         return false;
@@ -1928,8 +2108,21 @@ class CbAraci {
       if (this.susturuldu(c)) { this.sayac.susturDusen += 1; return false; }   // susturulan: sessizce atılır
       return true;
     }
+    // Canlı çeviri metni (digicbserver/t/<kanal>/<gönderen>)
+    if (konu.startsWith(`${ONEK}t/`)) {
+      const izin = this.metinIzni(c, konu, yuk);
+      if (!izin) { c.dusen += 1; this.sayac.metinDusen = (this.sayac.metinDusen || 0) + 1; }
+      return izin;
+    }
+    // Yol durumu (digicbserver/y/<kurulum>_<yuva>): yalnız kendi kurulumunun yuvalarına.
+    if (konu.startsWith(`${ONEK}y/`)) {
+      const anahtar = konu.slice(ONEK.length + 2);
+      if (c.iid && !anahtar.startsWith(`${c.iid}_`) && !this.sahiplikGecer(c, konu)) { return false; }
+      return true;
+    }
     const s = konuSahibi(konu);
     if (!s) { return true; }
+    if (c.iid && s.id !== c.iid && ozelOda(konu) === null && !this.sahiplikGecer(c, konu)) { return false; }
     // Özel oda: yalnız üye, yalnız kendi konusuna yayınlar.
     const oda = ozelOda(konu);
     if (oda !== null) {
@@ -1972,7 +2165,8 @@ class CbAraci {
             c.yayinTazeleme = c.yayinTut === true && presenceAyni(c.sonSeyrek, imza)
               && imza.zaman - c.sonSeyrek.zaman < SEYREK_MS;
           }
-          if (this.susturuldu(c)) {
+          c.txGizliSon = this.txGizli(c);
+          if (c.txGizliSon) {
             const g = presenceGizle(yuk);
             if (g !== yuk) { c.yukYerine = g; }
           }
@@ -1988,6 +2182,21 @@ class CbAraci {
       c.dusen += 1;
       this.sayac.susturDusen += 1;
       return false;
+    }
+    // Kanal engeli (kanal moderatörü): susturma sessizdir; engelde uygulama dürtülür (mandalı bıraksın).
+    if (this.web.kanalEngel.size > 0 && oda === null && yuk.length > 1) {
+      const engel = this.kanalEngeli(c, Number(konu.split('/')[2]) * 8 + yuk[1]);
+      if (engel !== null) {
+        if (c.kesik && simdi - c.sonSes > SES_SUSMA_MS && simdi >= (c.totBekleme || 0)) { c.kesik = false; }
+        c.sonSes = simdi;
+        c.dusen += 1;
+        this.sayac.susturDusen += 1;
+        if (engel === 'eng' && simdi - (c.kisitDurt || 0) > KISIT_DURT_MS) {
+          c.kisitDurt = simdi;
+          this.durt(c, 'u');
+        }
+        return false;
+      }
     }
     // Kanal kısıtlaması (web "chlocks"): mod paketin [1]. baytıdır. Özel odaya uygulanmaz.
     if (this.web.kisit.size > 0 && oda === null && yuk.length > 1) {
@@ -2055,9 +2264,14 @@ class CbAraci {
       k.c.sonSes = simdi;
       this.kanalKilidi.set(kilitAd, { c, son: simdi });
     } else if (k && k.c !== c && !k.c.kapali && simdi - k.son <= KANAL_SUSMA_MS) {
-      if (c.ustune && this.ustuneYetkili(c, k.c)) {
+      if (c.ustune && this.ustuneYetkili(c, k.c, kanal, yuk.length > 1 ? yuk[1] : null)) {
         // Yönetici / `talkover` izinli moderatör "Üstüne konuş": kanal onun olur, konuşan mandaldan düşer.
         this.log.info(`CB: ${this.yonetici(c) ? 'yonetici' : 'moderator'} ustune konustu ${c.kimlik} (kanal ${kanal}, kesilen ${k.c.kimlik})`);
+        const ustMod = this.moderator(c);
+        if (ustMod && k.c.iid) {
+          this.web.ustuneTeslim.push({ id: k.c.iid, nick: k.c.ad || '', ch: Number(kanal), md: yuk.length > 1 ? yuk[1] : null, mod: ustMod.nick, ts: Math.floor(simdi / 1000) });
+          if (this.web.ustuneTeslim.length > TESLIM_MAKS) { this.web.ustuneTeslim.shift(); }
+        }
         this.dusur(k.c);
         k.c.kesik = true;
         k.c.sonSes = simdi;
@@ -2083,7 +2297,45 @@ class CbAraci {
       if (k || this.kanalKilidi.size < KANAL_KILIDI_MAKS) { this.kanalKilidi.set(kilitAd, { c, son: simdi }); }
     }
     c.sonSes = simdi;
+    // Canlı çeviri metni yalnız bu yayının (kanal + mod) arkasından kabul edilir; Break bipi yayın sayılmaz.
+    if (oda === null && yuk.length > 1) {
+      const sahip = this.kanalKilidi.get(kilitAd);
+      if (sahip && sahip.c === c) {
+        const y = c.metinYayin;
+        if (!y || y.kanal !== Number(kanal) || y.mod !== yuk[1] || simdi - y.son > SES_SUSMA_MS) {
+          c.metinYayin = { kanal: Number(kanal), mod: yuk[1], son: simdi, metin: 0 };
+        } else { y.son = simdi; }
+      }
+    }
     if (oda === null && yuk.length > 1) { this.konusmaKaydet(c, kanal, yuk[1], simdi); }
+    return true;
+  }
+
+  /**
+   * Canlı çeviri metni iletilsin mi? Yük {"v":1,"l":"tr","md":0,"x":"metin"}. Metin sesle aynı kurallara bağlıdır:
+   * sesi iletilmeyen (susturulan, kesilen, TX'e kapalı / engelli kanaldaki) istemcinin metni de iletilmez.
+   */
+  metinIzni(c, konu, yuk) {
+    const p = konu.split('/');
+    if (p.length !== 4 || !c.iid || p[3] !== c.iid || c.eski || c.kesik || yuk.length > METIN_YUK_MAKS) { return false; }
+    if (!/^[1-9][0-9]?$/.test(p[2])) { return false; }
+    const kanal = Number(p[2]);
+    let j = null;
+    try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { return false; }
+    if (!j || typeof j !== 'object' || typeof j.x !== 'string' || j.x.trim() === '' || j.x.length > METIN_KARAKTER_MAKS
+        || typeof j.l !== 'string' || !/^[a-z]{2,3}$/.test(j.l) || !Number.isInteger(j.md) || j.md < 0 || j.md > 4) { return false; }
+    // Az önce bu kanal + modda sesi iletilmiş olmalı; yayın başına bir metin.
+    const y = c.metinYayin;
+    if (!y || y.kanal !== kanal || y.mod !== j.md || Date.now() - y.son > METIN_SURE_MS || y.metin > 0) { return false; }
+    if (this.susturuldu(c)) { this.sayac.susturDusen += 1; return false; }
+    if (this.kanalEngeli(c, kanal * 8 + j.md) !== null) { return false; }
+    const ks = this.web.kisit.get(kanal * 8 + j.md);
+    if (ks !== undefined) {
+      if ((ks & KISIT_TX) !== 0 && !this.yonetici(c)) { return false; }
+      if ((ks & KISIT_RX) !== 0) { c.rxKapali = true; }
+    }
+    y.metin = 1;
+    c.metinKonum = kanal * 8 + j.md;
     return true;
   }
 
@@ -2187,6 +2439,7 @@ class CbAraci {
       if (tazeleme && alici.seyrek && alici !== sahip) { this.sayac.seyrekAtlanan += 1; continue; }
       if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
       if (this.yalnizYonetici && !this.yonetici(alici)) { continue; }
+      if (this.sesKonum >= 0 && this.kanalEngeli(alici, this.sesKonum) === 'eng') { continue; }   // bu kanaldan engelli: duymaz
       // Susturulan yayıncının kendisi: aslını alır (sahipYuk) ya da yeniden yayında hiç almaz (zaten aslı onda)
       if (sahip !== null && alici === sahip) {
         if (sahipYuk === null) { continue; }
