@@ -296,10 +296,15 @@ async function sunucuKur(cfg, ad) {
 /* ── Sınama çerçevesi ─────────────────────────────────────────────────────── */
 
 const sonuc = [];
+let sinaSira = 0;
 const acik = [];
 
 async function sina(ad, fn) {
   if (process.env.SINA && !ad.includes(process.env.SINA)) { return; }   // tek sınama: SINA='kanal moderatoru'
+  if (process.env.PARCA) {   // paralel koşu: PARCA=0/4 … 3/4 (sınamaların hepsi dört süreçte birer kez koşar)
+    const [i, n] = process.env.PARCA.split('/').map(Number);
+    if (sinaSira++ % n !== i) { return; }
+  }
   try {
     await fn();
     sonuc.push({ ad, ok: true });
@@ -1576,6 +1581,54 @@ async function main() {
     esit((await c.bekle(k2, 2000)).yuk, '{"l":[[17,0,3]],"r":{"a":["ULAK"],"m":{"KARTAL":"17"}}}', 'kisisel listede de');
   });
 
+  await sina('denetim botu: muaf ses gitmez, bildirim denetlenir, dusurur ve web kuyruguna yazar, ad korunur, bot konusamaz', async () => {
+    const ANAHTAR_BOT = 'bot-test-anahtari-0123456789abcdef0123456789';
+    const B = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV, bot: ANAHTAR_BOT } } }, 'BOT');
+    const bagla = async (uyg, id, anahtar, ad) => {
+      const c = await istemci(B.port);
+      esit(await mqttBaglan(c, yeniKimlik(uyg, id, anahtar)), 0, `${id} rc`);
+      if (ad) { c.mqtt(yayinPaketi(`digicbserver/p/${id}`, JSON.stringify({ name: ad, ch: 19, md: 0, tx: false }), 0, true, 0)); }
+      return c;
+    };
+    const pk = (m) => Buffer.concat([Buffer.from([1, 0, 0, 0, 2, 0]), Buffer.from(m)]);
+    const bot = await bagla('bot', 'digicbbotfm', ANAHTAR_BOT, 'Digi CB');
+    bot.mqtt(abonePaketi(5, [['digicbserver/a/+/+', 0]]));
+    await bot.bekle((e) => e.t === 'SUBACK', 2000);
+    const kisi = await bagla('dcb', 'botkisi0001', ANAHTAR_DCB, 'KARTAL');
+    kisi.mqtt(abonePaketi(6, [['digicbserver/x/botkisi0001', 0], ['digicbserver/a/+/+', 0]]));
+    await kisi.bekle((e) => e.t === 'SUBACK', 2000);
+    const mod = await bagla('dcb', 'botmod00001', ANAHTAR_DCB, null);
+    const modC = Array.from(B.araci.istemciler).find((c) => c.iid === 'botmod00001');
+    modC.yoneticiHash = 'h1';
+    B.araci.web.modlar.set('h1', { nick: 'MOD', id: 'botmod00001', p: new Set() });
+    const ses = (e) => e.t === 'PUBLISH' && e.konu.startsWith('digicbserver/a/');
+    mod.mqtt(yayinPaketi('digicbserver/a/20/botmod00001', pk('muaf'), 0, false, 0));
+    kisi.mqtt(yayinPaketi('digicbserver/a/19/botkisi0001', pk('kisi'), 0, false, 0));
+    const g = (await bot.topla(ses, 300)).map((e) => e.konu).join(',');
+    esit(g, 'digicbserver/a/19/botkisi0001', 'bot yalniz muaf olmayani duyar');
+
+    const bildir = (o, kim = bot) => kim.mqtt(yayinPaketi('digicbserver/bot', JSON.stringify(o), 0, false, 0));
+    bildir({ id: 'botmod00001', ch: 20, md: 0, t: 'stuck', u: true });           // muaf
+    bildir({ id: 'botkisi0001', ch: 21, md: 0, t: 'stuck', u: true });           // o kanalda konuşmadı
+    bildir({ id: 'botkisi0001', ch: 19, md: 0, t: 'uydurma', u: true });         // bilinmeyen tür
+    bildir({ id: 'botkisi0001', ch: 19, md: 0, t: 'stuck', u: true }, kisi);     // bot değil
+    await bekle(80);
+    esit(B.araci.web.botOlay.length, 0, 'gecersiz bildirimler atildi');
+    bildir({ id: 'botkisi0001', ch: 19, md: 0, t: 'stuck', u: true, w: true });
+    const x = await kisi.bekle((e) => e.t === 'PUBLISH' && e.konu === 'digicbserver/x/botkisi0001', 2000);
+    esit(x.yuk, 'u', 'durtme');
+    esit(B.araci.web.botOlay.map((o) => `${o.id}:${o.t}:${o.u}:${o.w}`).join(','), 'botkisi0001:stuck:1:1', 'web kuyrugu');
+    await kisi.topla(ses, 50);   // önceki iki ses kuyruktan alınır
+    kisi.mqtt(yayinPaketi('digicbserver/a/19/botkisi0001', pk('kesik'), 0, false, 0));
+    bot.mqtt(yayinPaketi('digicbserver/a/19/digicbbotfm', pk('bot'), 0, false, 0));
+    esit((await bot.topla(ses, 250)).length + (await kisi.topla(ses, 50)).length, 0, 'dusurulenin ve botun sesi iletilmez');
+
+    esit(await mqttBaglan(await istemci(B.port), yeniKimlik('dcb', 'digicbbotfm', ANAHTAR_DCB)), 2, 'bot kimligi baskasina kapali');
+    const taklit = await istemci(B.port);
+    esit(await mqttBaglan(taklit, yeniKimlik('dv', 'bottaklit01', ANAHTAR_DV)), 0, 'taklit rc');
+    taklit.mqtt(yayinPaketi('digicbserver/p/bottaklit01', JSON.stringify({ name: 'DIGI CB', ch: 9, tx: false }), 0, false, 0));
+    await taklit.bekle((e) => e.t === 'CLOSE', 3000);
+  });
   await sina('acil anons kimligi: anahtar yoksa rc 4, uygulama anahtari uyarisi anons icin cikmaz', async () => {
     const c = await istemci(D.port);
     esit(await mqttBaglan(c, yeniKimlik('anons', 'afadanahtarsiz', 'yanlis-anahtar-0123456789abcdef0123456789')), 4, 'rc');

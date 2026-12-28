@@ -181,6 +181,19 @@ const UYGULAMALAR = ['dcb', 'dv'];
  */
 const ANONS_UYGULAMA = 'anons';
 const ANONS_ADLARI_VARSAYILAN = ['AFAD'];
+/*
+ * DENETİM BOTU (digicb-bot, her mod için bir bağlantı): isteğe bağlı dördüncü kimlik "bot". Anahtarı cb.appKeys.bot;
+ * yalnız bu makineden bağlanır, hiçbir kanalda konuşamaz. Anahtar tanımlıysa cb.botName (varsayılan "Digi CB") korunur.
+ * MUAF: yönetici, moderatör, korunan adlar ve acil anons. Bunların sesi bota HİÇ iletilmez, bot bildirimi de uygulanmaz.
+ * Bildirim: "digicbserver/bot" (broker tüketir, iletilmez), yük {"id","ch","md","t":tür,"u":düşür mü,"w":uyar mı,"x":not}.
+ * Broker hedefin az önce o kanal + modda konuştuğunu ve muaf olmadığını denetler; `u` ise mandaldan düşürür, olayı
+ * sonraki eşitlemede web'e `bot_events` ile bildirir (web uyarıyı kullanıcının dilinde gönderir ve günlüğe yazar).
+ */
+const BOT_UYGULAMA = 'bot';
+const BOT_ADI_VARSAYILAN = 'Digi CB';
+const BOT_TURLER = new Set(['stuck', 'stuck_bg', 'music', 'noise', 'speech']);
+const BOT_KIMLIK_RE = /^digicbbot/;
+const BOT_KONUSMA_MS = 60 * 1000;     // bildirim, hedefin son sesinden en çok bu kadar sonra kabul edilir
 const ANAHTAR_MIN = 32;
 const KES_GECIKME_MS = 400;
 // Yönetici/moderatör "kes"inden sonra Digi CB dışı istemci (Digi Voice CB, eski sürüm) bu süre yeniden bağlanamaz:
@@ -315,6 +328,7 @@ function okuAyar(cfg, log) {
     legacy: c.legacy === true || (c.legacy !== false && c.legacyUntil !== undefined && c.legacyUntil !== null),
     legacyUntil: null,
     anonsAdlari: new Set(),
+    botAdi: null,
   };
   const ak = (c.appKeys && typeof c.appKeys === 'object') ? c.appKeys : {};
   for (const u of UYGULAMALAR) {
@@ -322,6 +336,10 @@ function okuAyar(cfg, log) {
   }
   if (typeof ak[ANONS_UYGULAMA] === 'string' && ak[ANONS_UYGULAMA].length >= ANAHTAR_MIN) {
     ayar.appKeys[ANONS_UYGULAMA] = ak[ANONS_UYGULAMA];
+  }
+  if (typeof ak[BOT_UYGULAMA] === 'string' && ak[BOT_UYGULAMA].length >= ANAHTAR_MIN) {
+    ayar.appKeys[BOT_UYGULAMA] = ak[BOT_UYGULAMA];
+    ayar.botAdi = adIskeleti(typeof c.botName === 'string' && c.botName ? c.botName : BOT_ADI_VARSAYILAN) || null;
   }
   const adlar = Array.isArray(c.announcerNames) ? c.announcerNames : ANONS_ADLARI_VARSAYILAN;
   for (const a of adlar) { const sk = adIskeleti(a); if (sk) { ayar.anonsAdlari.add(sk); } }
@@ -652,6 +670,7 @@ class CbAraci {
       uyari: { oto: false, esik: 5 * 60 * 1000, ozel: new Map(), ozelKanal: new Set(), kacin: new Set() },
       kanalEngel: new Map(),              // kurulum -> Map(kanal * 8 + mod -> { sus, eng }: bitiş ms | 0 süresiz | undefined yok)
       ustuneTeslim: [],                   // moderatörün üstüne konuşup kestiği yayınlar (işlem kaydı)
+      botOlay: [],                        // denetim botunun olayları (sonraki eşitlemede web'e)
       uyariTeslim: [],                    // gönderilen uyarılar (sonraki eşitlemede web'e bildirilir)
     };
     /** kanal * 8 + mod -> { bas: görüşmenin başı, son: son ses, kisiler: Map(kurulum -> son ses), otoSon, elSon } */
@@ -694,6 +713,33 @@ class CbAraci {
     if (!c.yoneticiHash || this.yonetici(c)) { return null; }
     const m = this.web.modlar.get(c.yoneticiHash);
     return m && m.id === c.iid ? m : null;
+  }
+
+  /** Denetim botundan muaf mı: yönetici, moderatör, korunan ad, acil anons ve botun kendisi. */
+  botMuaf(c) {
+    return c.app === ANONS_UYGULAMA || c.app === BOT_UYGULAMA || !!this.yonetici(c) || !!this.moderator(c) || this.korunanAd(c.ad);
+  }
+
+  /** Bot bildirimi (digicbserver/bot): denetlenir, uygulanır, web kuyruğuna eklenir. */
+  botBildirim(bot, yuk) {
+    let j = null;
+    try { j = JSON.parse(yuk.toString('utf8')); } catch (err) { return false; }
+    if (!j || typeof j !== 'object' || !KIMLIK_RE.test(String(j.id || '')) || !BOT_TURLER.has(j.t)) { return false; }
+    const simdi = Date.now();
+    let h = null;
+    for (const c of this.istemciler) { if (c.iid === j.id && c.baglandi && !c.kapali) { h = c; break; } }
+    if (!h || this.botMuaf(h)) { return false; }
+    const y = h.metinYayin;   // sesi son iletilen kanal + mod
+    if (!y || y.kanal !== j.ch || y.mod !== j.md || simdi - y.son > BOT_KONUSMA_MS) { return false; }
+    const surer = simdi - h.sonSes < SES_SUSMA_MS;
+    const dusur = j.u === true && surer;   // yayını bittiyse düşürülecek bir şey yok
+    if (dusur) { this.dusur(h, 'bot'); }
+    this.web.botOlay.push({ id: h.iid, nick: h.ad || '', ch: j.ch, md: j.md, t: j.t, u: dusur ? 1 : 0, w: j.w === true ? 1 : 0,
+      x: typeof j.x === 'string' ? j.x.slice(0, 200) : '', ts: Math.floor(simdi / 1000) });
+    if (this.web.botOlay.length > TESLIM_MAKS) { this.web.botOlay.shift(); }
+    setImmediate(() => this.esitle());   // uyarı bir sonraki tura kalmasın
+    this.log.info(`CB: bot ${j.t} ${h.kimlik} (kanal ${j.ch}, mod ${j.md}${dusur ? ', dusuruldu' : ''}${j.w === true ? ', uyari' : ''})`);
+    return true;
   }
 
   /**
@@ -874,7 +920,7 @@ class CbAraci {
     const yuk = Buffer.from(JSON.stringify(to ? { t: tur, ch, md, to } : { t: tur, ch, md }), 'utf8');
     let n = 0;
     for (const c of this.istemciler) {
-      if (!c.iid || !c.baglandi || c.kapali || c.app === ANONS_UYGULAMA || c.kanal !== ch || this.yonetici(c)) { continue; }
+      if (!c.iid || !c.baglandi || c.kapali || c.app === ANONS_UYGULAMA || c.app === BOT_UYGULAMA || c.kanal !== ch || this.yonetici(c)) { continue; }
       if (herkes) {
         if (c.mod !== md) { continue; }
       } else {
@@ -1155,7 +1201,7 @@ class CbAraci {
   }
 
   /** Mandaldan düşür: istemcinin süren/sonraki 1,5 sn'lik sesi atılır, uygulamaya dürtme gider. */
-  dusur(c) {
+  dusur(c, yapan = 'yonetici') {
     const simdi = Date.now();
     // Aynı komut hem yöneticinin dürtmesiyle hem web eşitlemesiyle gelir: ikincisi yeni yayını kesmesin.
     if (simdi - c.dusurZaman < DUSUR_TEKRAR_MS) { return; }
@@ -1165,7 +1211,7 @@ class CbAraci {
       c.sonSes = simdi;
     }
     this.durt(c, 'u');
-    this.log.info(`CB: yonetici mandaldan dusurdu ${c.kimlik}`);
+    this.log.info(`CB: ${yapan} mandaldan dusurdu ${c.kimlik}`);
   }
 
   /** Kes: uygulamaya dürtme gider (kesme/engel iletisini web'den alsın), kısa süre sonra bağlantı kapanır. */
@@ -1186,7 +1232,9 @@ class CbAraci {
     if (!ad) { return null; }
     if (this.web.engel.nick.has(String(ad).toUpperCase())) { return 'engelli-ad'; }
     const sk = adIskeleti(ad);
+    if (sk && c.app === BOT_UYGULAMA && this.ayar.botAdi === sk) { return null; }   // ad web'de korumalı olsa da botundur
     if (sk && this.ayar.anonsAdlari.has(sk) && c.app !== ANONS_UYGULAMA) { return 'korumali-ad'; }
+    if (sk && this.ayar.botAdi === sk && c.app !== BOT_UYGULAMA) { return 'korumali-ad'; }
     if (sk && this.web.korunan.has(sk)) {
       const y = this.yonetici(c);
       if (!y || adIskeleti(y.nick) !== sk) { return 'korumali-ad'; }
@@ -1205,6 +1253,7 @@ class CbAraci {
     let teslim = [];
     let uyariTeslim = [];
     let ustuneTeslim = [];
+    let botOlay = [];
     let istek = null;
     let sinir = null;
     const son = (veri) => {
@@ -1214,10 +1263,15 @@ class CbAraci {
       this.web.suruyor = false;
       if (veri) {
         this.esitUygula(veri);
+        // Botun düşürdüğü yayın: web bayrağı artık hazır, uygulama ctl.php'yi yeniden sorsun (mandalı kendisi de bıraksın).
+        for (const o of botOlay) {
+          if (o.u) { for (const c of this.istemciler) { if (c.iid === o.id) { this.durt(c, 'u'); } } }
+        }
       } else {
         // Başarısız eşitleme: gönderilemeyen teslim onayları kaybolmasın, sonraki istekte yeniden gider.
         if (teslim.length) { this.web.adTeslim = teslim.concat(this.web.adTeslim).slice(-TESLIM_MAKS); }
         if (ustuneTeslim.length) { this.web.ustuneTeslim = ustuneTeslim.concat(this.web.ustuneTeslim).slice(-TESLIM_MAKS); }
+        if (botOlay.length) { this.web.botOlay = botOlay.concat(this.web.botOlay).slice(-TESLIM_MAKS); }
         if (uyariTeslim.length) { this.web.uyariTeslim = uyariTeslim.concat(this.web.uyariTeslim).slice(-TESLIM_MAKS); }
       }
     };
@@ -1244,8 +1298,10 @@ class CbAraci {
       teslim = this.web.adTeslim.splice(0);
       uyariTeslim = this.web.uyariTeslim.splice(0);
       ustuneTeslim = this.web.ustuneTeslim.splice(0);
+      botOlay = this.web.botOlay.splice(0);
       const gonderilen = { feat: ['chban'], clients: liste };
       if (ustuneTeslim.length) { gonderilen.talkover = ustuneTeslim; }
+      if (botOlay.length) { gonderilen.bot_events = botOlay; }
       if (teslim.length) { gonderilen.rename_done = teslim; }
       if (uyariTeslim.length) { gonderilen.chnotice_done = uyariTeslim; }
       const govde = Buffer.from(JSON.stringify(gonderilen), 'utf8');
@@ -1852,7 +1908,7 @@ class CbAraci {
     }
     // Digi CB / Digi Voice: kullanıcı "digicbserver", parola "dcbs1.<uygulama>.<HMAC hex>",
     // istemci kimliği "digicbserver-<kurulum>". İmza istemci kimliğine bağlıdır (başka kurulumda geçmez).
-    const yeni = /^dcbs1\.(dcb|dv|anons)\.([a-f0-9]{64})$/.exec(duzParola === null ? '' : duzParola);
+    const yeni = /^dcbs1\.(dcb|dv|anons|bot)\.([a-f0-9]{64})$/.exec(duzParola === null ? '' : duzParola);
     if (yeni) {
       const anahtar = this.ayar.appKeys[yeni[1]];
       const kimlikTamam = kimlik.s.startsWith(KIMLIK_ONEK) && KIMLIK_RE.test(kimlik.s.slice(KIMLIK_ONEK.length));
@@ -1862,8 +1918,8 @@ class CbAraci {
         this.log.warn(`CB: gecersiz uygulama imzasi (istemci #${c.id}, kimlik ${kimlik.s}, ${c.ip})`);
         return this.connack(c, 4, true);
       }
-      if (yeni[1] === ANONS_UYGULAMA && !/^(127\.|::1$)/.test(c.ip || '')) {
-        this.log.warn(`CB: anons kimligi yalniz yerelden baglanir (istemci #${c.id}, ${c.ip})`);
+      if ((yeni[1] === ANONS_UYGULAMA || yeni[1] === BOT_UYGULAMA) && !/^(127\.|::1$)/.test(c.ip || '')) {
+        this.log.warn(`CB: ${yeni[1]} kimligi yalniz yerelden baglanir (istemci #${c.id}, ${c.ip})`);
         return this.connack(c, 5, true);
       }
       c.app = yeni[1];
@@ -1898,12 +1954,17 @@ class CbAraci {
       if (vasiyet) {
         const vs = konuSahibi(vasiyet.konu);
         // k/ (yetenek, kanal kısıtlaması) ve n/ (kanal uyarısı) yalnız broker'dan çıkar: vasiyetle de yazılamaz.
-        if (/^digicbserver\/(x|oz|e|k|n|t)\//.test(vasiyet.konu) || seviyeSayisi(vasiyet.konu) > ADAY_SEVIYE_MAKS
+        if (/^digicbserver\/((x|oz|e|k|n|t)\/|bot$)/.test(vasiyet.konu) || seviyeSayisi(vasiyet.konu) > ADAY_SEVIYE_MAKS
             || (vs && c.iid && vs.id !== c.iid)) {
           this.log.warn(`CB: izinsiz vasiyet konusu yok sayildi ${kimlik.s} (${c.ip})`);
           vasiyet = null;
         }
       }
+    }
+    // Bot kimlikleri ayrılmıştır: uygulamalar botu bu kimlikten tanır, başka istemci kullanamaz (tersi de geçerli).
+    if (c.iid && BOT_KIMLIK_RE.test(c.iid) !== (c.app === BOT_UYGULAMA)) {
+      this.log.warn(`CB: bot kimligi yalniz denetim botunundur ${kimlik.s} (${c.ip})`);
+      return this.connack(c, 2, true);
     }
     c.yoneticiHash = yoneticiHash;
     // Engelli kurulum / IP bağlanamaz / blocked install or IP cannot connect
@@ -2054,6 +2115,12 @@ class CbAraci {
    *  • Mandaldan düşürülen istemcinin sesi, 1,5 sn susana kadar atılır.
    */
   yonetimIzni(c, konu, yuk) {
+    // Denetim botu bildirimi: broker tüketir. Botun kendisi yalnız presence yayınlar, hiçbir kanalda konuşamaz.
+    if (konu === `${ONEK}bot`) {
+      if (c.app !== BOT_UYGULAMA || !this.botBildirim(c, yuk)) { c.dusen += 1; }
+      return false;
+    }
+    if (c.app === BOT_UYGULAMA && konu !== `${ONEK}p/${c.iid}`) { c.dusen += 1; return false; }
     // Yönetici dürtmesi (digicbserver/x/<kurulum>): yalnız doğrulanmış yönetici gönderebilir; broker komutu hemen uygular.
     if (konu.startsWith(`${ONEK}x/`)) {
       const hedef = konu.slice(ONEK.length + 2);
@@ -2432,10 +2499,14 @@ class CbAraci {
     const kare = wsKare(0x2, paket);
     let eskiKare = null;   // geçiş: eski sürüme eski önekli kopya (gerekince bir kez kurulur)
     const oda = ozelOda(konu);
+    // Denetim botu: muaf kişinin sesi / metni ona iletilmez.
+    const botaKapali = this.tutYazan !== null && this.tutYazan !== undefined && /^digicbserver\/[at]\//.test(konu)
+      && this.botMuaf(this.tutYazan);
 
     for (const alici of this.alicilar(konu).keys()) {
       if (!alici.baglandi || alici.kapali) { continue; }
       if (ozelHedef !== null && alici.iid !== ozelHedef) { continue; }
+      if (botaKapali && alici.app === BOT_UYGULAMA) { continue; }
       if (tazeleme && alici.seyrek && alici !== sahip) { this.sayac.seyrekAtlanan += 1; continue; }
       if (oda !== null && !this.odaUyesi(alici, oda)) { continue; }
       if (this.yalnizYonetici && !this.yonetici(alici)) { continue; }
