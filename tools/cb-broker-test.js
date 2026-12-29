@@ -1362,7 +1362,7 @@ async function main() {
     await bekleMs(80);
 
     // 1) Kanal 19 FM TX'e kapalı: kullanıcının FM sesi atılır + 'u' dürtmesi; AM geçer; yönetici FM'de konuşur.
-    H.araci.esitUygula({ ...yon, chlocks: [[19, 0, 1], [9, 0, 1], [9, 1, 5], [99, 0, 1], [5, 7, 1], [6, 0, 4]] });
+    H.araci.esitUygula({ ...yon, chlocks: [[19, 0, 1], [9, 0, 1], [9, 1, 5], [1000, 0, 1], [5, 7, 1], [6, 0, 4]] });
     esit((await dv.bekle(liste, 2000)).yuk, '{"l":[[9,0,1],[9,1,5],[19,0,1]]}', 'liste dagitildi (gecersizler atildi)');
     kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'fm-yasak'), 0, false, 0));
     esit((await kul.bekle(durtme, 2000)).yuk, 'u', 'TX kapali: mandal dusurme durtmesi');
@@ -1395,6 +1395,112 @@ async function main() {
     await bekleMs(700);
     kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(0, 'serbest'), 0, false, 0));
     esit(adlar(await dv.topla(ses, 300)), 'serbest', 'kaldirilinca ses gecer');
+    // 5) Açık kanallar (web "chopen"): AM 19 kapalı, AM 41 açık. Kapalı kanalda ses geçmez, yönetici konuşur; liste "k" ile gider,
+    //    FM dışı 41-80 "l"ye yazılmaz; bozuk liste yok sayılır.
+    const v = (n) => '1'.repeat(n) + '0'.repeat(80 - n);
+    const am = `${'1'.repeat(18)}0${'1'.repeat(21)}1${'0'.repeat(39)}`;
+    H.araci.esitUygula({ ...yon, chlocks: [], chopen: [v(80), am, v(40), v(40), v(40)] });
+    const y5 = JSON.parse((await dv.bekle(liste, 2000)).yuk);
+    esit(JSON.stringify(y5.l), '[[19,1,3]]', 'kapali kanal l listesinde (yalniz 1-40)');
+    esit(y5.k[1], am, 'acik kanallar k ile gider');
+    await bekleMs(700);
+    kul.mqtt(yayinPaketi('digicbserver/a/19/kisitkul001', pk(1, 'am-kapali'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), '', 'kapali kanalda ses gecmez');
+    esit(H.araci.web.kisit.has(41 * 8 + 1), false, 'AM 41 acik');
+    esit(H.araci.web.kisit.has(42 * 8 + 1), true, 'AM 42 kapali');
+    // 6) Kanal ekleme / silme: FM 81-150 eklendi, AM 19 silindi, FM 151 yok. Silinende yönetici de konuşamaz.
+    const am2 = `${'1'.repeat(18)}2${'1'.repeat(21)}`;
+    H.araci.esitUygula({ ...yon, chlocks: [[120, 0, 1], [30, 0, 1]], chopen: ['1'.repeat(150), am2, v(40), v(40), v(40)] });
+    const y6 = JSON.parse((await dv.bekle(liste, 2000)).yuk);
+    esit(y6.k[0].length, 150, 'eklenen kanallar k ile gider');
+    esit(JSON.stringify(y6.l), '[[19,1,3],[30,0,1],[120,0,1]]', 'l: silinen AM 19 + kisitlar (AM 41+ yazilmaz)');
+    esit(H.araci.kisitBak(150, 0), undefined, 'FM 150 var');
+    esit(H.araci.kisitBak(151, 0) & 3, 3, 'FM 151 yok');
+    esit(H.araci.kisitBak(999, 2) & 3, 3, 'USB 999 yok');
+    await bekleMs(700);
+    adm.mqtt(yayinPaketi('digicbserver/a/19/kisitadmin1', pk(1, 'am-silinmis'), 0, false, 0));
+    esit(adlar(await dv.topla(ses, 300)), '', 'silinen kanalda yoneticinin sesi de gecmez');
+    H.araci.esitUygula({ ...yon, chlocks: [], chopen: ['1'] });
+    esit((await dv.bekle(liste, 2000)).yuk, '{"l":[]}', 'bozuk liste yok sayilir');
+  });
+
+  await sina('yonetim kanali: yalniz yonetici + moderator; normal kullanici ne gorur ne duyar; cagri, geldi / redetti, ceviri metni, yetki kalkinca cikis', async () => {
+    const M = await sunucuKur({ cb: { appKeys: { dcb: ANAHTAR_DCB, dv: ANAHTAR_DV } } }, 'M');
+    const ozet = (x) => crypto.createHash('sha256').update(x).digest('hex');
+    const [K1, K2, K3, K4, K5] = ['a1', 'b2', 'c3', 'd4', 'e5'].map((x) => x.repeat(32));
+    const mods = [{ h: ozet(K3), nick: 'KARTAL', id: 'ykmod00001', p: [], s: [[19, 0]] }, { h: ozet(K4), nick: 'HANS', id: 'ykmod00002', p: [] }];
+    const temel = { ok: true, protected: ['ULAK', 'GIZLI'], mod_protected: ['KARTAL', 'HANS'], mods,
+      admins: [{ h: ozet(K1), nick: 'ULAK', id: 'ykadm00001' }, { h: ozet(K2), nick: 'GIZLI', id: 'ykadm00002' }] };
+    M.araci.esitUygula(temel);
+    const YK = 'digicb-yonetim';
+    const pub = (e) => e.t === 'PUBLISH';
+    const bekleMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    const baglan = async (iid, ad, ek, o) => {
+      const c = await istemci(M.port);
+      const k = yeniKimlik((o && o.app) || 'dcb', iid, (o && o.app) === 'dv' ? ANAHTAR_DV : ANAHTAR_DCB);
+      esit(await mqttBaglan(c, ek ? { ...k, parola: `${k.parola}|${ek}` } : k), 0, `rc ${iid}`);
+      c.oz = (t) => c.mqtt(yayinPaketi(`digicbserver/oz/${YK}`, JSON.stringify({ t }), 0, false, 0));
+      c.gir = () => c.mqtt(abonePaketi(6, [[`digicbserver/a/o${YK}/+`, 0], [`digicbserver/q/${YK}/+`, 1], [`digicbserver/t/o${YK}/+`, 0]]));
+      c.var = (h) => c.mqtt(yayinPaketi(`digicbserver/q/${YK}/${iid}`, JSON.stringify({ name: ad, ch: 1, md: 0, tx: false, hid: !!h }), 0, true, 0));
+      c.ses = () => c.mqtt(yayinPaketi(`digicbserver/a/o${YK}/${iid}`, Buffer.from([1, 0, 1, 2, 3, 4]), 0, false, 0));
+      c.metin = (x) => c.mqtt(yayinPaketi(`digicbserver/t/o${YK}/${iid}`, JSON.stringify({ v: 1, l: 'es', md: 0, x }), 0, false, 0));
+      c.al = async (ms) => (await c.topla(pub, ms || 120)).map((e) => { const s = e.konu.split('/');
+        if (s[1] !== 'oz') { return `${s[1]}:${s[3]}`; } const j = JSON.parse(e.yuk); return [j.t, j.ad, j.n, j.v].filter((v) => v !== undefined && v !== '').join(' '); }).sort().join(',');
+      c.mqtt(abonePaketi(5, [[`digicbserver/oz/${iid}`, 0]]));
+      await c.bekle((e) => e.t === 'SUBACK', 2000);
+      c.mqtt(yayinPaketi(`digicbserver/p/${iid}`, JSON.stringify({ name: ad, ch: 19, md: 0, tx: false, hid: !!(o && o.gizli) }), 0, true, 0));
+      return c;
+    };
+    const u = await baglan('ykadm00001', 'ULAK', K1);
+    const g = await baglan('ykadm00002', 'GIZLI', K2, { gizli: true });
+    const k = await baglan('ykmod00001', 'KARTAL', K3);
+    const h = await baglan('ykmod00002', 'HANS', K4, { app: 'dv' });
+    const n = await baglan('yknormal01', 'ALI');
+    n.mqtt(abonePaketi(7, [['digicbserver/#', 0]])); n.gir();
+    await bekleMs(80); await n.topla(pub, 60);
+    // Yetki: normal kullanıcıya hiçbir yanıt yok
+    for (const c of [u, g, k, h, n]) { c.oz('hazir'); }
+    esit((await Promise.all([u, g, k, h, n].map((c) => c.al()))).join('|'), 'yetki 0 1|yetki 0 1|yetki 0 1|yetki 0 1|', 'yetki yaniti');
+    n.oz('katil'); n.oz('cagir'); n.var(); n.ses(); n.metin('x');
+    esit((await Promise.all([u, k, n].map((c) => c.al()))).join('|'), '||', 'yetkisiz katilamaz, cagiramaz, yanit almaz');
+    // Üye olmayan yetkili de duymaz / yayınlayamaz
+    k.gir(); k.oz('cagir'); k.ses();
+    u.oz('katil'); u.gir(); u.var();
+    esit((await Promise.all([u, k, n].map((c) => c.al()))).join('|'), 'durum 1,katildi,q:ykadm00001|durum 1|', 'giris; uye olmayan oda konusunu almaz');
+    await Promise.all([g, h].map((c) => c.topla(pub, 40)));
+    // Çağrı: gizli yönetici de çağrılır; ikinci çağrı bekletilir
+    u.oz('cagir');
+    esit((await Promise.all([u, g, k, h, n].map((c) => c.al()))).join('|'), 'cagrildi 3|cagri ULAK|cagri ULAK|cagri ULAK|', 'cagri');
+    u.oz('cagir'); const bk = JSON.parse((await u.bekle(pub, 1000)).yuk); esit(`${bk.t} ${bk.s > 55 && bk.s <= 60}`, 'bekle true', 'cagri araligi');
+    h.oz('red'); h.oz('red'); esit(await u.al(), 'redetti HANS', 'redetti bir kez');
+    k.oz('katil'); k.gir(); k.var();
+    esit(await u.al(), 'durum 2,geldi KARTAL,q:ykmod00001', 'geldi');
+    await Promise.all([k, h, g, n].map((c) => c.topla(pub, 60)));
+    // Gizli yönetici girer: moderatör sayıdan anlamaz, yönetici görür
+    g.oz('katil'); g.gir(); g.var(true);
+    const [su, sk2, sh] = await Promise.all([u.al(), k.al(), h.al()]);
+    esit(`${su}|${sk2}|${sh}`, 'durum 3,geldi GIZLI,q:ykadm00002|durum 2,q:ykadm00002|durum 2', 'gizli yonetici sayisi');
+    await g.topla(pub, 40);
+    // Ses + çeviri metni yalnız üyelere; normal kanal aynı anda serbest
+    k.ses(); k.metin('hola'); k.metin('iki');
+    n.mqtt(yayinPaketi('digicbserver/a/19/yknormal01', Buffer.from([1, 0, 1, 2, 3, 4]), 0, false, 0));
+    const r = await Promise.all([u, g, h, n].map((c) => c.al(200)));
+    esit(r.join('|'), 'a:ykmod00001,t:ykmod00001|a:ykmod00001,t:ykmod00001||a:yknormal01', 'ses ve metin yalniz uyelere');
+    u.ses(); esit((await k.topla((e) => pub(e) && e.konu.startsWith(`digicbserver/a/o${YK}/`), 120)).filter((e) => e.konu.endsWith('ykadm00001')).length, 0, 'oda mesgulken ikinci ses gecmez');
+    // Sonradan bağlanan yetkili süren çağrıyı görür; ayrılmış kimlik kullanılamaz
+    const k5 = { ...temel, mods: [...mods, { h: ozet(K5), nick: 'NEU', id: 'ykmod00003', p: [] }], mod_protected: ['KARTAL', 'HANS', 'NEU'] };
+    const y = await baglan('ykmod00003', 'BASKA', K5); y.oz('hazir'); esit(await y.al(), '', 'web yetkisi gelmeden yanit yok');
+    M.araci.esitUygula(k5); esit(await y.al(), 'cagri ULAK,yetki 2 1', 'yetki sonradan gelince');
+    const s = await istemci(M.port); esit(await mqttBaglan(s, yeniKimlik('dcb', YK, ANAHTAR_DCB)), 2, 'ayrilmis kimlik');
+    // Yetki kalkınca hemen çıkar
+    await Promise.all([k, u, g].map((c) => c.topla(pub, 60)));
+    M.araci.esitUygula({ ...k5, mods: k5.mods.slice(1), mod_protected: ['HANS', 'NEU'] });
+    esit(await k.al(), 'kapandi,q:ykmod00001,yetki 0 0'.replace('q:ykmod00001,', ''), 'yetkisi kalkan cikar');
+    u.ses(); esit(await k.al(), '', 'yetkisi kalkan duymaz');
+    // Kopunca üyelik biter
+    await u.topla(pub, 60); g.soket ? g.soket.destroy() : g.kapat && g.kapat();
+    esit(await u.al(200), 'durum 1,q:ykadm00002', 'kopan uye dusulur');
+    esit([...M.araci.tutulan.keys()].filter((x) => x.includes(`/q/${YK}/`)).join(), `digicbserver/q/${YK}/ykadm00001`, 'sakli presence temizlenir');
   });
 
   await sina('canli ceviri metni (t/): yalniz sesi iletilen, kendi kimligiyle, yayin basina bir; susturma, engel, TX/RX kisiti; saklanmaz', async () => {
@@ -1506,7 +1612,7 @@ async function main() {
     // 3) Engel: 17 FM'de konuşamaz + duymaz, kısıt bandı yalnız ona; 20 FM ve 17 AM serbest
     await bekleMs(1700);
     await a.topla(durtme, 20); await a.topla(sesler, 20); await m.topla(sesler, 20);
-    K.araci.esitUygula({ ...temel, chbans: { kmkulla0001: [[17, 0, 2, 0], [99, 0, 2, 0]] } });
+    K.araci.esitUygula({ ...temel, chbans: { kmkulla0001: [[17, 0, 2, 0], [1000, 0, 2, 0]] } });
     esit((await a.bekle(liste, 2000)).yuk, '{"l":[[17,0,3]]}', 'kisiye ozel kisit listesi');
     esit((await b.topla(liste, 150)).length, 0, 'digerlerine gitmez');
     a.ses(17, 0, 'yasak'); await bekleMs(30); a.ses(17, 1, 'am'); a.ses(20, 0, 'yirmi');
